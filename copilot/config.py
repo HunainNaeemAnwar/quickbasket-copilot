@@ -12,6 +12,8 @@ from langchain_core.rate_limiters import InMemoryRateLimiter
 
 DEFAULT_STORE_TODAY = "2026-12-21"
 DEFAULT_REQUESTS_PER_MINUTE = 6.0
+DEFAULT_REQUESTY_BASE_URL = "https://router.requesty.ai/v1"
+DEFAULT_REQUESTY_MODEL = "google/gemma-4-31b-it"
 
 
 def store_today() -> str:
@@ -21,27 +23,8 @@ def store_today() -> str:
     return value or DEFAULT_STORE_TODAY
 
 
-def get_model() -> BaseChatModel:
-    """Create and return the configured chat model using init_chat_model.
-
-    Reads GOOGLE_API_KEY, MODEL, and REQUESTS_PER_MINUTE from the environment
-    (or .env). Does not set temperature so Gemini 3 models keep their default.
-    Raises ValueError with a clear message if required settings are missing.
-    """
-    load_dotenv()
-
-    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
-    if not api_key:
-        raise ValueError(
-            "Missing GOOGLE_API_KEY. Set it in your .env file (see .env.example)."
-        )
-
-    model_name = os.getenv("MODEL", "").strip()
-    if not model_name:
-        raise ValueError(
-            "Missing MODEL. Set it in your .env file (e.g. google_genai:gemini-3.1-flash-lite)."
-        )
-
+def _get_rate_limiter() -> InMemoryRateLimiter:
+    """Build an InMemoryRateLimiter from REQUESTS_PER_MINUTE."""
     rpm_raw = os.getenv("REQUESTS_PER_MINUTE", str(DEFAULT_REQUESTS_PER_MINUTE)).strip()
     try:
         rpm = float(rpm_raw)
@@ -53,12 +36,55 @@ def get_model() -> BaseChatModel:
         raise ValueError(
             f"Invalid REQUESTS_PER_MINUTE={rpm_raw!r}. Must be greater than 0."
         )
-
-    rate_limiter = InMemoryRateLimiter(
+    return InMemoryRateLimiter(
         requests_per_second=rpm / 60.0,
         check_every_n_seconds=0.1,
         max_bucket_size=1,
     )
+
+
+def get_model() -> BaseChatModel:
+    """Create and return the configured chat model using init_chat_model.
+
+    Supports:
+    - Google Gemini via GOOGLE_API_KEY + MODEL (e.g. google_genai:gemini-3.1-flash-lite)
+    - Requesty.ai (OpenAI-compatible) via REQUESTY_API_KEY + MODEL
+      (defaults to google/gemma-4-31b-it at https://router.requesty.ai/v1)
+
+    Does not set temperature so Gemini 3 models keep their default.
+    Raises ValueError with a clear message if required settings are missing.
+    """
+    load_dotenv()
+
+    rate_limiter = _get_rate_limiter()
+    model_name = os.getenv("MODEL", "").strip()
+    requesty_key = os.getenv("REQUESTY_API_KEY", "").strip()
+    google_key = os.getenv("GOOGLE_API_KEY", "").strip()
+
+    use_requesty = bool(requesty_key) and not model_name.startswith("google_genai:")
+    if use_requesty:
+        target_model = (model_name or DEFAULT_REQUESTY_MODEL).removeprefix("openai:")
+        base_url = (
+            os.getenv("REQUESTY_BASE_URL", "").strip() or DEFAULT_REQUESTY_BASE_URL
+        )
+        return init_chat_model(
+            target_model,
+            model_provider="openai",
+            base_url=base_url,
+            api_key=requesty_key,
+            rate_limiter=rate_limiter,
+            max_retries=3,
+        )
+
+    if not google_key:
+        raise ValueError(
+            "Missing GOOGLE_API_KEY. Set it in your .env file (see .env.example)."
+        )
+
+    if not model_name:
+        raise ValueError(
+            "Missing MODEL. Set it in your .env file (e.g. google_genai:gemini-3.1-flash-lite)."
+        )
 
     return init_chat_model(
         model_name,
@@ -75,9 +101,7 @@ def main() -> None:
         print(f"Configuration error: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    reply = model.invoke(
-        "Say hello from QuickBasket Support Copilot in one short sentence."
-    )
+    reply = model.invoke("aur tum kasie ho?")
     print(reply.content)
 
 

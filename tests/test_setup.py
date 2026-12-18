@@ -61,6 +61,7 @@ def test_S7c_settings_read_from_environment(
     assert store_today() == "2026-12-25"
 
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("REQUESTY_API_KEY", raising=False)
     monkeypatch.setenv("MODEL", "google_genai:gemini-3.1-flash-lite")
     with pytest.raises(ValueError, match="GOOGLE_API_KEY"):
         get_model()
@@ -69,3 +70,30 @@ def test_S7c_settings_read_from_environment(
     monkeypatch.delenv("MODEL", raising=False)
     with pytest.raises(ValueError, match="MODEL"):
         get_model()
+
+
+def test_S7d_requesty_config_builds_openai_compatible_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify REQUESTY_API_KEY configures init_chat_model with Requesty base_url."""
+    monkeypatch.setattr("copilot.config.load_dotenv", lambda *args, **kwargs: False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setenv("REQUESTY_API_KEY", "req-test-key")
+    monkeypatch.setenv("MODEL", "google/gemma-4-31b-it")
+
+    captured: dict[str, object] = {}
+
+    def fake_init_chat_model(model: str, **kwargs: object) -> str:
+        captured["model"] = model
+        captured.update(kwargs)
+        return "fake-requesty-model"
+
+    monkeypatch.setattr("copilot.config.init_chat_model", fake_init_chat_model)
+
+    result = get_model()
+    assert result == "fake-requesty-model"
+    assert captured["model"] == "google/gemma-4-31b-it"
+    assert captured["model_provider"] == "openai"
+    assert captured["base_url"] == "https://router.requesty.ai/v1"
+    assert captured["api_key"] == "req-test-key"
+    assert "temperature" not in captured
