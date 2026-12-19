@@ -1,7 +1,7 @@
 # Spec: Support chat agent and logs
 
 - Feature: 02 Support chat agent and logs
-- Status: Draft
+- Status: Done
 
 > A spec says WHAT and WHY. No code, file names or libraries.
 
