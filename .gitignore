@@ -13,3 +13,8 @@ __pycache__/
 logs/
 
 .DS_Store
+
+# Spec examples and templates
+specs/_example-library-loans/
+specs/_templates/
+specs/README.md
