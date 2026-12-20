@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.types import Command
 
 from copilot.agent import build_agent
 from copilot.config import get_model
@@ -33,6 +34,81 @@ def _extract_reply_text(messages: Sequence[Any]) -> str:
                 return "".join(parts)
             return str(content)
     return ""
+
+
+def _stream_turn(
+    agent: Any,
+    payload: Any,
+    config: dict[str, Any],
+    print_fn: Callable[[str], None],
+) -> tuple[str, list[Any]]:
+    """Stream one agent run/resume, printing tool names and returning (reply, interrupts)."""
+    reply_text = ""
+    interrupts: list[Any] = []
+
+    for chunk in agent.stream(payload, config=config, stream_mode="updates"):
+        if not isinstance(chunk, dict):
+            continue
+        if "__interrupt__" in chunk:
+            raw_interrupts = chunk["__interrupt__"]
+            if isinstance(raw_interrupts, (list, tuple)):
+                interrupts.extend(raw_interrupts)
+            elif raw_interrupts is not None:
+                interrupts.append(raw_interrupts)
+            continue
+        for node_output in chunk.values():
+            if not isinstance(node_output, dict):
+                continue
+            messages = node_output.get("messages") or []
+            for msg in messages:
+                tool_calls = getattr(msg, "tool_calls", None) or []
+                for tc in tool_calls:
+                    name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")
+                    if name:
+                        print_fn(f"  [tool] {name}")
+            candidate = _extract_reply_text(messages)
+            if candidate:
+                reply_text = candidate
+
+    return reply_text, interrupts
+
+
+def _collect_hitl_decisions(
+    interrupts: list[Any],
+    thread_id: str,
+    log_path: str | Path,
+    input_fn: Callable[[str], str],
+    print_fn: Callable[[str], None],
+) -> list[dict[str, Any]]:
+    """Prompt staff to approve or reject pending tool calls and log each decision (G8)."""
+    decisions: list[dict[str, Any]] = []
+    for intr in interrupts:
+        value = getattr(intr, "value", intr)
+        action_requests = value.get("action_requests", []) if isinstance(value, dict) else []
+        for req in action_requests:
+            tool_name = str(req.get("name", "issue_refund"))
+            tool_args = req.get("args") or {}
+            print_fn(
+                f"  [approval required] {tool_name}: "
+                f"{json.dumps(tool_args, ensure_ascii=False)}"
+            )
+            raw_choice = input_fn("Approve? (approve/reject): ").strip().lower()
+            decision = "approve" if raw_choice in ("a", "approve", "yes", "y") else "reject"
+            default_reason = "Approved by staff" if decision == "approve" else "Rejected by staff"
+            reason = input_fn("Reason: ").strip() or default_reason
+            log_event(
+                log_path,
+                "approval",
+                thread_id=thread_id,
+                tool=tool_name,
+                decision=decision,
+                reason=reason,
+            )
+            if decision == "approve":
+                decisions.append({"type": "approve"})
+            else:
+                decisions.append({"type": "reject", "message": reason})
+    return decisions
 
 
 def run_chat(
@@ -70,27 +146,28 @@ def run_chat(
         )
 
         reply_text = ""
+        config = {"configurable": {"thread_id": thread_id}}
         try:
-            for chunk in agent.stream(
+            reply_text, interrupts = _stream_turn(
+                agent,
                 {"messages": [HumanMessage(content=user_text)]},
-                config={"configurable": {"thread_id": thread_id}},
-                stream_mode="updates",
-            ):
-                if not isinstance(chunk, dict):
-                    continue
-                for node_output in chunk.values():
-                    if not isinstance(node_output, dict):
-                        continue
-                    messages = node_output.get("messages") or []
-                    for msg in messages:
-                        tool_calls = getattr(msg, "tool_calls", None) or []
-                        for tc in tool_calls:
-                            name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", "")
-                            if name:
-                                print_fn(f"  [tool] {name}")
-                    candidate = _extract_reply_text(messages)
-                    if candidate:
-                        reply_text = candidate
+                config,
+                print_fn,
+            )
+            while interrupts:
+                decisions = _collect_hitl_decisions(
+                    interrupts,
+                    thread_id,
+                    log_path,
+                    input_fn,
+                    print_fn,
+                )
+                reply_text, interrupts = _stream_turn(
+                    agent,
+                    Command(resume={"decisions": decisions}),
+                    config,
+                    print_fn,
+                )
         except Exception as exc:
             log_event(
                 log_path,
