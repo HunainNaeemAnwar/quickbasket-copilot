@@ -4,7 +4,7 @@
 !.env.example
 
 # Python and tools
-.venv/ setup project structure, config, fakes, and setup tests (S1-S7) setup project structure, config, fakes, and setup tests (S1-S7)
+.venv/
 __pycache__/
 *.pyc
 .pytest_cache/
