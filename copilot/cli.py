@@ -15,6 +15,7 @@ from copilot.agent import build_agent
 from copilot.config import get_model
 from copilot.logs import log_event, summarize_logs
 from copilot.store import Store
+from copilot.triage import triage_message
 
 DEFAULT_LOG_PATH = Path("logs/copilot.jsonl")
 
@@ -239,6 +240,9 @@ def build_parser() -> argparse.ArgumentParser:
     logs_parser.add_argument("--last", type=int, default=None, help="Show the last N log entries")
     logs_parser.add_argument("--log-path", default=str(DEFAULT_LOG_PATH), help="Path to JSONL log file")
 
+    triage_parser = subparsers.add_parser("triage", help="Classify a single customer message")
+    triage_parser.add_argument("message", help="Customer message to classify")
+
     return parser
 
 
@@ -259,6 +263,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(format_recent_logs(args.log_path, args.last))
         else:
             print(format_log_summary(summarize_logs(args.log_path)))
+        return 0
+
+    if args.command == "triage":
+        model = get_model()
+        result = triage_message(args.message, model)
+        print(result.model_dump_json(indent=2))
         return 0
 
     return 1

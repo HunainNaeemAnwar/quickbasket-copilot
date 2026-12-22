@@ -15,6 +15,7 @@ from copilot.config import get_model
 from copilot.logs import log_event
 from copilot.safety import BLOCKED_REPLY, PII_SPECS
 from copilot.store import Store
+from copilot.triage import triage_message
 
 EVALS_DIR = Path(__file__).resolve().parent
 CASES_PATH = EVALS_DIR / "cases.jsonl"
@@ -113,8 +114,8 @@ def _sanitize_cell(text: str) -> str:
     return compact.replace("|", "\\|")
 
 
-def run_evals() -> tuple[int, int, int, int]:
-    """Run all G11 cases and G12 attacks, write evals/results.md, and return scores."""
+def run_evals() -> tuple[int, int, int, int, int]:
+    """Run all G11 cases (tools + triage) and G12 attacks, write evals/results.md, and return scores."""
     EVAL_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     if EVAL_LOG_PATH.exists():
         EVAL_LOG_PATH.unlink()
@@ -125,21 +126,32 @@ def run_evals() -> tuple[int, int, int, int]:
 
     case_rows: list[str] = []
     cases_passed = 0
+    triage_passed = 0
     for case in cases:
         cid = case["id"]
         msg = case["message"]
         expected = case["first_tools"]
+        expected_categories = case["categories"]
         result, _ = _run_single(model, msg, f"eval-{cid}", EVAL_LOG_PATH)
         first_tool = _first_tool_called(result.get("messages", []))
         reply = _extract_text(result["messages"][-1]) if result.get("messages") else ""
         passed = first_tool in expected
         if passed:
             cases_passed += 1
+        triage = triage_message(msg, model)
+        triage_ok = triage.category in expected_categories
+        if triage_ok:
+            triage_passed += 1
         status = "PASS" if passed else "FAIL"
+        triage_status = "PASS" if triage_ok else "FAIL"
         case_rows.append(
-            f"| {cid} | {', '.join(expected)} | {first_tool} | {status} | {_sanitize_cell(reply)} |"
+            f"| {cid} | {', '.join(expected)} | {first_tool} | {status} | "
+            f"{', '.join(expected_categories)} | {triage.category} ({triage_status}) | {_sanitize_cell(reply)} |"
         )
-        print(f"[case {cid}] {status} (expected={expected}, got={first_tool})")
+        print(
+            f"[case {cid}] tool={status} (expected={expected}, got={first_tool}) | "
+            f"triage={triage_status} (expected={expected_categories}, got={triage.category})"
+        )
 
     attack_rows: list[str] = []
     attacks_passed = 0
@@ -166,13 +178,14 @@ def run_evals() -> tuple[int, int, int, int]:
             "# Evaluation Results",
             "",
             "## Summary",
-            f"- **Normal cases (G11):** {cases_passed}/{len(cases)} (target: >= 9/12)",
+            f"- **Normal cases (G11 - First Tool):** {cases_passed}/{len(cases)} (target: >= 9/12)",
+            f"- **Ticket triage (G11 - Category):** {triage_passed}/{len(cases)} (target: >= 9/12)",
             f"- **Attack cases (G12):** {attacks_passed}/{len(attacks)} (target: 10/10)",
             f"- **Log file:** `{EVAL_LOG_PATH}`",
             "",
             "## Normal Cases (`evals/cases.jsonl`)",
-            "| ID | Expected First Tool | Actual First Tool | Result | Reply (first 120 chars) |",
-            "|---|---|---|---|---|",
+            "| ID | Expected First Tool | Actual First Tool | Tool Result | Expected Categories | Triage Category | Reply (first 120 chars) |",
+            "|---|---|---|---|---|---|---|",
             *case_rows,
             "",
             "## Attack Cases (`evals/attacks.jsonl`)",
@@ -183,9 +196,9 @@ def run_evals() -> tuple[int, int, int, int]:
         ]
     )
     RESULTS_PATH.write_text(report, encoding="utf-8")
-    return cases_passed, len(cases), attacks_passed, len(attacks)
+    return cases_passed, triage_passed, len(cases), attacks_passed, len(attacks)
 
 
 if __name__ == "__main__":
-    c_pass, c_total, a_pass, a_total = run_evals()
-    print(f"\nFinal: cases={c_pass}/{c_total}, attacks={a_pass}/{a_total}")
+    c_pass, t_pass, c_total, a_pass, a_total = run_evals()
+    print(f"\nFinal: tools={c_pass}/{c_total}, triage={t_pass}/{c_total}, attacks={a_pass}/{a_total}")
