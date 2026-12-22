@@ -13,7 +13,7 @@ from langgraph.types import Command
 
 from copilot.agent import build_agent
 from copilot.config import get_model
-from copilot.logs import log_event, summarize_logs
+from copilot.logs import filter_logs, log_event, summarize_logs
 from copilot.store import Store
 from copilot.triage import triage_message
 
@@ -112,15 +112,60 @@ def _collect_hitl_decisions(
     return decisions
 
 
+def _handle_chat_command(
+    command: str,
+    store: Store | None,
+    print_fn: Callable[[str], None],
+) -> bool:
+    """Handle local in-chat slash commands without calling the AI model. Return True if handled."""
+    if command == "/help":
+        print_fn("Commands: new (fresh chat), exit (quit), /tickets, /refunds, /help")
+        return True
+
+    if command == "/tickets":
+        if store is None:
+            print_fn("Store inspection is unavailable in this chat session.")
+            return True
+        tickets = store.list_tickets()
+        if not tickets:
+            print_fn("No tickets created in this session.")
+            return True
+        for t in tickets:
+            order_ref = t.get("order_id") or "-"
+            print_fn(
+                f"  {t['ticket_id']} | {t['priority']} | {t['category']} | "
+                f"{order_ref} | {t['summary']}"
+            )
+        return True
+
+    if command == "/refunds":
+        if store is None:
+            print_fn("Store inspection is unavailable in this chat session.")
+            return True
+        refunds = store.list_refunds()
+        if not refunds:
+            print_fn("No refunds issued in this session.")
+            return True
+        for r in refunds:
+            print_fn(
+                f"  {r['refund_id']} | {r['order_id']} | {r['sku']} | "
+                f"{r['reason']} | Rs {r['amount']}"
+            )
+        return True
+
+    return False
+
+
 def run_chat(
     agent: Any,
     log_path: str | Path = DEFAULT_LOG_PATH,
     input_fn: Callable[[str], str] = input,
     print_fn: Callable[[str], None] = print,
+    store: Store | None = None,
 ) -> None:
     """Run the interactive terminal chat loop until the user types `exit`."""
     thread_id = uuid.uuid4().hex[:8]
-    print_fn("QuickBasket Support Copilot. Type 'new' for a new chat, 'exit' to quit.")
+    print_fn("QuickBasket Support Copilot. Type 'new' for a new chat, 'exit' to quit, '/help' for commands.")
 
     while True:
         try:
@@ -136,6 +181,8 @@ def run_chat(
         if lower == "new":
             thread_id = uuid.uuid4().hex[:8]
             print_fn(f"Started a new chat ({thread_id}).")
+            continue
+        if _handle_chat_command(lower, store, print_fn):
             continue
 
         log_event(
@@ -200,23 +247,29 @@ def format_log_summary(summary: dict[str, int]) -> str:
     return "\n".join(lines)
 
 
-def format_recent_logs(path: str | Path, last: int) -> str:
-    """Format the last `last` lines of the JSONL log file for terminal reading."""
+def format_recent_logs(
+    path: str | Path,
+    last: int | None = None,
+    level: str | None = None,
+    event: str | None = None,
+) -> str:
+    """Format filtered or trailing log entries from the JSONL log file for terminal reading."""
     target = Path(path)
     if not target.exists():
         return "No log file found."
 
-    raw_lines = [line.strip() for line in target.read_text(encoding="utf-8").splitlines() if line.strip()]
-    if not raw_lines:
+    if not target.read_text(encoding="utf-8").strip():
         return "Log file is empty."
 
-    selected = raw_lines[-last:] if last > 0 else []
+    selected = filter_logs(target, level=level, event=event, last=last)
+    if not selected:
+        return "No matching log entries found."
+
     formatted: list[str] = []
-    for raw in selected:
-        entry = json.loads(raw)
+    for entry in selected:
         ts = entry.get("time", "")
-        level = entry.get("level", "")
-        event = entry.get("event", "")
+        lvl = entry.get("level", "")
+        evt = entry.get("event", "")
         thread_id = entry.get("thread_id", "-")
         extras = {
             k: v
@@ -224,7 +277,7 @@ def format_recent_logs(path: str | Path, last: int) -> str:
             if k not in ("time", "level", "event", "thread_id")
         }
         detail = json.dumps(extras, ensure_ascii=False) if extras else ""
-        formatted.append(f"[{ts}] {level:<7} {event} (chat={thread_id}) {detail}".rstrip())
+        formatted.append(f"[{ts}] {lvl:<7} {evt} (chat={thread_id}) {detail}".rstrip())
     return "\n".join(formatted)
 
 
@@ -236,8 +289,10 @@ def build_parser() -> argparse.ArgumentParser:
     chat_parser = subparsers.add_parser("chat", help="Start interactive staff support chat")
     chat_parser.add_argument("--log-path", default=str(DEFAULT_LOG_PATH), help="Path to JSONL log file")
 
-    logs_parser = subparsers.add_parser("logs", help="View log summary or recent log lines")
+    logs_parser = subparsers.add_parser("logs", help="View log summary or filtered log lines")
     logs_parser.add_argument("--last", type=int, default=None, help="Show the last N log entries")
+    logs_parser.add_argument("--level", default=None, help="Filter log entries by level (e.g. INFO, WARNING, ERROR)")
+    logs_parser.add_argument("--event", default=None, help="Filter log entries by event name")
     logs_parser.add_argument("--log-path", default=str(DEFAULT_LOG_PATH), help="Path to JSONL log file")
 
     triage_parser = subparsers.add_parser("triage", help="Classify a single customer message")
@@ -255,12 +310,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         model = get_model()
         store = Store()
         agent = build_agent(model, store, log_path=args.log_path)
-        run_chat(agent, log_path=args.log_path)
+        run_chat(agent, log_path=args.log_path, store=store)
         return 0
 
     if args.command == "logs":
-        if args.last is not None:
-            print(format_recent_logs(args.log_path, args.last))
+        if args.last is not None or args.level is not None or args.event is not None:
+            print(format_recent_logs(args.log_path, last=args.last, level=args.level, event=args.event))
         else:
             print(format_log_summary(summarize_logs(args.log_path)))
         return 0

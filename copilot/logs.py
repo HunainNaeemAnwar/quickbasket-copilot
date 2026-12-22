@@ -106,3 +106,35 @@ def summarize_logs(path: str | Path) -> dict[str, int]:
                     summary["refunds_rejected"] += 1
 
     return summary
+
+
+def filter_logs(
+    path: str | Path,
+    level: str | None = None,
+    event: str | None = None,
+    last: int | None = None,
+) -> list[dict[str, Any]]:
+    """Read JSONL log entries filtered by optional `level`, `event`, and trailing `last` count."""
+    target = Path(path)
+    if not target.exists():
+        return []
+
+    target_level = level.upper() if level else None
+    target_event = event.lower() if event else None
+    entries: list[dict[str, Any]] = []
+
+    with target.open("r", encoding="utf-8") as f:
+        for line in f:
+            raw = line.strip()
+            if not raw:
+                continue
+            entry = json.loads(raw)
+            if target_level and str(entry.get("level", "")).upper() != target_level:
+                continue
+            if target_event and str(entry.get("event", "")).lower() != target_event:
+                continue
+            entries.append(entry)
+
+    if last is not None:
+        return entries[-last:] if last > 0 else []
+    return entries

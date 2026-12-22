@@ -194,3 +194,40 @@ def test_R27a_cli_chat_shows_tools_supports_new_and_exit(tmp_path: Path) -> None
     in_threads = [e["thread_id"] for e in entries if e["event"] == "message_in"]
     assert len(in_threads) == 2
     assert in_threads[0] != in_threads[1]
+
+
+def test_C1a_cli_chat_slash_commands_inspect_store_without_calling_model(tmp_path: Path) -> None:
+    """In-chat /help, /tickets, and /refunds inspect session store without calling the AI model."""
+    from copilot.cli import run_chat
+
+    log_file = tmp_path / "copilot.jsonl"
+    store = Store()
+    model = FakeChatModel(responses=[])
+    agent = build_agent(model, store, log_path=log_file)
+
+    inputs = iter(["/help", "/tickets", "/refunds", "exit"])
+    outputs: list[str] = []
+    run_chat(agent, log_path=log_file, input_fn=lambda _: next(inputs), print_fn=outputs.append, store=store)
+
+    joined_empty = "\n".join(outputs)
+    assert "/tickets" in joined_empty
+    assert "/refunds" in joined_empty
+    assert "No tickets created in this session." in joined_empty
+    assert "No refunds issued in this session." in joined_empty
+    assert len(model.calls) == 0
+    assert not log_file.exists()
+
+    assert store.create_ticket("Rider was late", "delivery_problem", "high", order_id="QB-1001")["ok"] is True
+    assert store.issue_refund("QB-1001", "F-102", "damaged")["ok"] is True
+
+    inputs2 = iter(["/tickets", "/refunds", "exit"])
+    outputs2: list[str] = []
+    run_chat(agent, log_path=log_file, input_fn=lambda _: next(inputs2), print_fn=outputs2.append, store=store)
+
+    joined_populated = "\n".join(outputs2)
+    assert "T-0001" in joined_populated
+    assert "Rider was late" in joined_populated
+    assert "RF-0001" in joined_populated
+    assert "QB-1001" in joined_populated
+    assert len(model.calls) == 0
+    assert not log_file.exists()
