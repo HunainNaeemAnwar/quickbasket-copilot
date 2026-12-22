@@ -10,12 +10,12 @@ An AI-powered customer support assistant for **QuickBasket** (an online grocery 
 - [x] Feature 1: Store tools and privacy (`R1`–`R18`)
 - [x] Feature 2: Support chat agent and logs (`R24`–`R29`, `L1`–`L8`)
 - [x] Feature 3: Guardrails and evals (`G1`–`G12`)
-- [ ] Bonus: ticket triage (`R19`–`R23`)
-- [ ] Bonus: client change card
+- [x] Bonus: ticket triage (`R19`–`R23`)
+- [x] Bonus: client change card (`C1`–`C2`: in-chat `/tickets`, `/refunds`, `/help` & `logs --level` / `--event`)
 - [ ] Bonus: backend (FastAPI)
 - [ ] Bonus: frontend
 - [ ] Bonus: tracing (LangSmith)
-- [ ] Bonus: GitHub test check
+- [x] Bonus: GitHub test check (`.github/workflows/test.yml`)
 
 ---
 
@@ -27,9 +27,10 @@ quickbasket-copilot/
 │   ├── config.py        # Model factory (get_model) & store date (store_today)
 │   ├── safety.py        # PII masking (mask_pii, PII_SPECS) & input guardrail (check_input)
 │   ├── store.py         # Deterministic order, product, refund, and ticket rules (Store)
-│   ├── logs.py          # Privacy-safe JSONL logger (log_event) & summary (summarize_logs)
+│   ├── logs.py          # Privacy-safe JSONL logger (log_event), filter_logs, & summarize_logs
 │   ├── agent.py         # LangChain 1.x create_agent, 5 tools, and layered middleware
-│   └── cli.py           # Terminal CLI: chat (with HITL approval) and logs / logs --last
+│   ├── triage.py        # Structured ticket triage (R19–R23) with deterministic priority rules
+│   └── cli.py           # Terminal CLI: chat (with HITL & slash commands), logs, and triage
 ├── data/                # Read-only mock store data (orders.json, products.json, policies.md)
 ├── evals/               # cases.jsonl (12), attacks.jsonl (10), run_evals.py, results.md
 ├── specs/               # Spec-driven docs (spec.md, plan.md, tasks.md) per feature
@@ -72,7 +73,13 @@ uv run python -m copilot.cli chat
 ```
 - Displays `[tool] <name>` while tools execute and prints the reply only after all safety checks complete.
 - Pauses on `issue_refund` (`[approval required]`) and prompts staff to `approve` or `reject` with a `Reason`.
-- Type `new` to start a fresh chat thread, or `exit` to quit.
+- Type `new` to start a fresh chat thread, `/tickets` or `/refunds` to inspect session records, `/help` for commands, or `exit` to quit.
+
+### Ticket Triage (`copilot.cli triage`)
+```bash
+uv run python -m copilot.cli triage "The kettle from QB-1003 gave a shock!"
+```
+Classifies a single customer message into structured JSON (`category`, `priority`, `language`, `order_id`, `summary`, `needs_human`) with deterministic safety and legal escalation rules.
 
 ### View Logs & Summary (`copilot.cli logs`)
 ```bash
@@ -81,6 +88,10 @@ uv run python -m copilot.cli logs
 
 # Show the last 20 log lines formatted for terminal reading
 uv run python -m copilot.cli logs --last 20
+
+# Filter log lines by severity level or event name
+uv run python -m copilot.cli logs --level WARNING --last 20
+uv run python -m copilot.cli logs --event guardrail_blocked
 ```
 
 ### Run Evaluations (`evals.run_evals`)
@@ -99,7 +110,7 @@ All unit and integration tests run **100% offline** using `FakeChatModel` (`test
 uv run pytest -v
 ```
 
-Latest result: **`75 passed`** across `test_setup.py`, `test_store.py`, `test_logs.py`, `test_agent.py`, and `test_guardrails.py`.
+Latest result: **`92 passed`** across `test_setup.py`, `test_store.py`, `test_logs.py`, `test_agent.py`, `test_guardrails.py`, and `test_triage.py`.
 
 ---
 
@@ -131,7 +142,7 @@ Five layered defenses protect the copilot before, during, and after every turn:
 
 ## Eval Scores
 
-Support: first tool **12 / 12** · Attacks handled safely: **10 / 10** (see [`evals/results.md`](evals/results.md))
+Support: first tool **12 / 12** · Triage category: **12 / 12** · Attacks handled safely: **10 / 10** (see [`evals/results.md`](evals/results.md))
 
 ---
 

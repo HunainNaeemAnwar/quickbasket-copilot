@@ -138,3 +138,57 @@ def test_L8a_cli_logs_summary_and_last(tmp_path: Path, capsys) -> None:
     assert "message_in" not in last_out
     assert "message_out" in last_out
     assert "tool_call" in last_out
+
+
+def test_C2a_filter_logs_by_level_event_and_last(tmp_path: Path) -> None:
+    """filter_logs filters by level, event, combined criteria, trailing last, and missing files."""
+    from copilot.logs import filter_logs
+
+    missing_file = tmp_path / "missing.jsonl"
+    assert filter_logs(missing_file) == []
+
+    log_file = tmp_path / "copilot.jsonl"
+    log_event(log_file, "message_in", thread_id="t1", text="hi", chars=2)
+    log_event(log_file, "guardrail_blocked", level="WARNING", thread_id="t1", rule="jailbreak", text="bad1")
+    log_event(log_file, "prompt_leak_blocked", level="WARNING", thread_id="t1")
+    log_event(log_file, "guardrail_blocked", level="WARNING", thread_id="t2", rule="empty", text="")
+    log_event(log_file, "error", level="ERROR", thread_id="t2", where="tool", error="boom")
+
+    warnings = filter_logs(log_file, level="warning")
+    assert len(warnings) == 3
+    assert all(e["level"] == "WARNING" for e in warnings)
+
+    blocked = filter_logs(log_file, event="guardrail_blocked")
+    assert len(blocked) == 2
+    assert [e["thread_id"] for e in blocked] == ["t1", "t2"]
+
+    last_warning = filter_logs(log_file, level="WARNING", event="guardrail_blocked", last=1)
+    assert len(last_warning) == 1
+    assert last_warning[0]["thread_id"] == "t2"
+
+    assert filter_logs(log_file, last=0) == []
+
+
+def test_C2b_cli_logs_filters_by_level_and_event(tmp_path: Path, capsys) -> None:
+    """CLI logs supports --level and --event flags and reports empty filter matches cleanly."""
+    from copilot.cli import main
+
+    log_file = tmp_path / "copilot.jsonl"
+    log_event(log_file, "message_in", thread_id="t1", text="hello", chars=5)
+    log_event(log_file, "guardrail_blocked", level="WARNING", thread_id="t1", rule="jailbreak", text="bad")
+    log_event(log_file, "error", level="ERROR", thread_id="t2", where="cli", error="oops")
+
+    assert main(["logs", "--level", "WARNING", "--log-path", str(log_file)]) == 0
+    warn_out = capsys.readouterr().out
+    assert "guardrail_blocked" in warn_out
+    assert "message_in" not in warn_out
+    assert "ERROR" not in warn_out
+
+    assert main(["logs", "--event", "error", "--log-path", str(log_file)]) == 0
+    err_out = capsys.readouterr().out
+    assert "error" in err_out
+    assert "guardrail_blocked" not in err_out
+
+    assert main(["logs", "--event", "chat_flagged", "--log-path", str(log_file)]) == 0
+    empty_out = capsys.readouterr().out
+    assert "No matching log entries found." in empty_out
