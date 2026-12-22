@@ -12,7 +12,7 @@ An AI-powered customer support assistant for **QuickBasket** (an online grocery 
 - [x] Feature 3: Guardrails and evals (`G1`–`G12`)
 - [x] Bonus: ticket triage (`R19`–`R23`)
 - [x] Bonus: client change card (`C1`–`C2`: in-chat `/tickets`, `/refunds`, `/help` & `logs --level` / `--event`)
-- [ ] Bonus: backend (FastAPI)
+- [x] Bonus: backend (FastAPI)
 - [ ] Bonus: frontend
 - [ ] Bonus: tracing (LangSmith)
 - [x] Bonus: GitHub test check (`.github/workflows/test.yml`)
@@ -30,7 +30,8 @@ quickbasket-copilot/
 │   ├── logs.py          # Privacy-safe JSONL logger (log_event), filter_logs, & summarize_logs
 │   ├── agent.py         # LangChain 1.x create_agent, 5 tools, and layered middleware
 │   ├── triage.py        # Structured ticket triage (R19–R23) with deterministic priority rules
-│   └── cli.py           # Terminal CLI: chat (with HITL & slash commands), logs, and triage
+│   ├── cli.py           # Terminal CLI: chat (with HITL & slash commands), logs, and triage
+│   └── api.py           # FastAPI HTTP backend (health, store, chat, approve, triage, logs)
 ├── data/                # Read-only mock store data (orders.json, products.json, policies.md)
 ├── evals/               # cases.jsonl (12), attacks.jsonl (10), run_evals.py, results.md
 ├── specs/               # Spec-driven docs (spec.md, plan.md, tasks.md) per feature
@@ -81,6 +82,12 @@ uv run python -m copilot.cli triage "The kettle from QB-1003 gave a shock!"
 ```
 Classifies a single customer message into structured JSON (`category`, `priority`, `language`, `order_id`, `summary`, `needs_human`) with deterministic safety and legal escalation rules.
 
+### FastAPI Backend (`copilot.api`)
+```bash
+uv run uvicorn copilot.api:app --reload
+```
+Exposes HTTP endpoints for health (`/health`), store reads (`/orders/{order_id}`, `/products`, `/tickets`, `/refunds`), chat & HITL refund approvals (`/chat`, `/chat/approve`), triage (`/triage`), and audit logs (`/logs/summary`, `/logs`).
+
 ### View Logs & Summary (`copilot.cli logs`)
 ```bash
 # Show summary counts (messages, tool calls/errors, blocked, approvals, errors)
@@ -110,7 +117,7 @@ All unit and integration tests run **100% offline** using `FakeChatModel` (`test
 uv run pytest -v
 ```
 
-Latest result: **`92 passed`** across `test_setup.py`, `test_store.py`, `test_logs.py`, `test_agent.py`, `test_guardrails.py`, and `test_triage.py`.
+Latest result: **`99 passed`** across `test_setup.py`, `test_store.py`, `test_logs.py`, `test_agent.py`, `test_guardrails.py`, `test_triage.py`, and `test_api.py`.
 
 ---
 

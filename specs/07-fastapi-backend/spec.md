@@ -1,7 +1,7 @@
 # Spec: FastAPI Backend (Bonus)
 
 - Feature: 07 FastAPI backend
-- Status: In Progress
+- Status: Done
 
 > A spec says WHAT and WHY. No code, file names or libraries.
 
