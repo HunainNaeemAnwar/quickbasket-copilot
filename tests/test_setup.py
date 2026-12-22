@@ -7,11 +7,17 @@ from pathlib import Path
 
 import pytest
 from langchain.agents import create_agent
+from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 
-from copilot.config import get_model, store_today
-from tests.fakes import FakeChatModel, make_tool_call_message
+from copilot.config import get_embeddings, get_model, get_vector_client, store_today
+from tests.fakes import (
+    FakeChatModel,
+    fake_embeddings,
+    make_tool_call_message,
+    memory_vector_store,
+)
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
@@ -97,3 +103,77 @@ def test_S7d_requesty_config_builds_openai_compatible_model(
     assert captured["base_url"] == "https://router.requesty.ai/v1"
     assert captured["api_key"] == "req-test-key"
     assert "temperature" not in captured
+
+
+def test_P6a_phase2_data_files_load() -> None:
+    """Verify customers.json and 20 help markdown files exist and load cleanly."""
+    customers = json.loads((DATA_DIR / "customers.json").read_text(encoding="utf-8"))
+    help_files = sorted((DATA_DIR / "help").glob("*.md"))
+
+    assert isinstance(customers, list)
+    assert len(customers) >= 1
+    assert all("customer_id" in c and "phone" in c for c in customers)
+    assert len(help_files) == 20
+
+
+def test_P6b_fake_embeddings_and_memory_vector_store() -> None:
+    """Verify fake_embeddings() and memory_vector_store() work offline."""
+    emb = fake_embeddings()
+    vec = emb.embed_query("Fresh items refund policy")
+    assert len(vec) == 64
+    assert vec == emb.embed_query("Fresh items refund policy")
+
+    store = memory_vector_store(emb)
+    store.add_documents(
+        [
+            Document(page_content="Fresh items refund policy", metadata={"file": "07.md"}),
+            Document(page_content="Karachi delivery areas", metadata={"file": "02.md"}),
+        ]
+    )
+    results = store.similarity_search_with_score("Fresh items refund policy", k=2)
+    assert len(results) == 2
+    assert results[0][0].metadata["file"] == "07.md"
+    assert results[0][1] > 0.99
+    assert results[0][1] > results[1][1]
+
+
+def test_P6c_phase2_embeddings_and_pinecone_config_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify get_embeddings() and get_vector_client() read env and validate keys."""
+    monkeypatch.setattr("copilot.config.load_dotenv", lambda *args, **kwargs: False)
+
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="GOOGLE_API_KEY"):
+        get_embeddings()
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-google-key")
+    monkeypatch.setenv("EMBEDDING_MODEL", "gemini-embedding-001")
+    monkeypatch.setenv("EMBEDDING_DIM", "768")
+
+    captured_emb: dict[str, object] = {}
+
+    def fake_google_embeddings(**kwargs: object) -> str:
+        captured_emb.update(kwargs)
+        return "fake-google-embeddings"
+
+    monkeypatch.setattr("copilot.config.GoogleGenerativeAIEmbeddings", fake_google_embeddings)
+    assert get_embeddings() == "fake-google-embeddings"
+    assert captured_emb["model"] == "gemini-embedding-001"
+    assert captured_emb["output_dimensionality"] == 768
+    assert "task_type" not in captured_emb
+
+    monkeypatch.delenv("PINECONE_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="PINECONE_API_KEY"):
+        get_vector_client()
+
+    monkeypatch.setenv("PINECONE_API_KEY", "test-pinecone-key")
+    captured_pc: dict[str, object] = {}
+
+    def fake_pinecone(**kwargs: object) -> str:
+        captured_pc.update(kwargs)
+        return "fake-pinecone-client"
+
+    monkeypatch.setattr("copilot.config.Pinecone", fake_pinecone)
+    assert get_vector_client() == "fake-pinecone-client"
+    assert captured_pc["api_key"] == "test-pinecone-key"
