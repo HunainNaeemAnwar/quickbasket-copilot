@@ -7,13 +7,18 @@ import sys
 
 from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
+from langchain_core.embeddings import Embeddings
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.rate_limiters import InMemoryRateLimiter
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from pinecone import Pinecone
 
 DEFAULT_STORE_TODAY = "2026-12-21"
 DEFAULT_REQUESTS_PER_MINUTE = 6.0
 DEFAULT_REQUESTY_BASE_URL = "https://router.requesty.ai/v1"
 DEFAULT_REQUESTY_MODEL = "google/gemma-4-31b-it"
+DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
+DEFAULT_EMBEDDING_DIM = 768
 
 
 def store_today() -> str:
@@ -93,8 +98,70 @@ def get_model() -> BaseChatModel:
     )
 
 
+def get_embeddings() -> Embeddings:
+    """Create and return the configured embedding model without setting task_type."""
+    load_dotenv()
+
+    google_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    if not google_key:
+        raise ValueError(
+            "Missing GOOGLE_API_KEY. Set it in your .env file (see .env.example)."
+        )
+
+    model_name = os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL).strip() or DEFAULT_EMBEDDING_MODEL
+    dim_raw = os.getenv("EMBEDDING_DIM", str(DEFAULT_EMBEDDING_DIM)).strip() or str(DEFAULT_EMBEDDING_DIM)
+    try:
+        dim = int(dim_raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid EMBEDDING_DIM={dim_raw!r}. Must be a positive integer."
+        ) from exc
+    if dim <= 0:
+        raise ValueError(
+            f"Invalid EMBEDDING_DIM={dim_raw!r}. Must be greater than 0."
+        )
+
+    return GoogleGenerativeAIEmbeddings(
+        model=model_name,
+        google_api_key=google_key,
+        output_dimensionality=dim,
+    )
+
+
+def get_vector_client() -> Pinecone:
+    """Create and return a Pinecone client configured from PINECONE_API_KEY."""
+    load_dotenv()
+
+    pinecone_key = os.getenv("PINECONE_API_KEY", "").strip()
+    if not pinecone_key:
+        raise ValueError(
+            "Missing PINECONE_API_KEY. Set it in your .env file (see .env.example)."
+        )
+
+    return Pinecone(api_key=pinecone_key)
+
+
+def _check_rag() -> None:
+    """Run one real embedding call and check Pinecone connectivity."""
+    try:
+        embeddings = get_embeddings()
+        client = get_vector_client()
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    vector = embeddings.embed_query("QuickBasket test")
+    client.list_indexes()
+    print(f"Embedding length: {len(vector)}")
+    print("Pinecone OK")
+
+
 def main() -> None:
-    """Run one real model call and print the reply, exiting cleanly on config errors."""
+    """Run one real model check (or `rag` check) and print the reply."""
+    if len(sys.argv) > 1 and sys.argv[1] == "rag":
+        _check_rag()
+        return
+
     try:
         model = get_model()
     except ValueError as exc:

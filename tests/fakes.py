@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
+from langchain_core.documents import Document
+from langchain_core.embeddings import DeterministicFakeEmbedding, Embeddings
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -106,3 +109,57 @@ class FakeChatModel(BaseChatModel):
             return raw
 
         return RunnableLambda(_invoke)
+
+
+def fake_embeddings() -> DeterministicFakeEmbedding:
+    """Return a deterministic 64-dim fake embedding model for offline tests."""
+    return DeterministicFakeEmbedding(size=64)
+
+
+def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    """Compute cosine similarity between two equal-length vectors."""
+    dot = sum(x * y for x, y in zip(a, b, strict=True))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+class InMemoryVectorStore:
+    """Minimal offline vector store with cosine similarity search for RAG tests."""
+
+    def __init__(self, embeddings: Embeddings) -> None:
+        self._embeddings = embeddings
+        self._records: list[tuple[Document, list[float]]] = []
+
+    def clear(self) -> None:
+        """Remove all stored documents."""
+        self._records.clear()
+
+    def add_documents(self, documents: Sequence[Document]) -> None:
+        """Embed and store documents in memory."""
+        if not documents:
+            return
+        vectors = self._embeddings.embed_documents([doc.page_content for doc in documents])
+        for doc, vec in zip(documents, vectors, strict=True):
+            self._records.append((doc, vec))
+
+    def similarity_search_with_score(
+        self, query: str, k: int = 3
+    ) -> list[tuple[Document, float]]:
+        """Return up to k (Document, cosine_score) pairs sorted best-first."""
+        if not self._records:
+            return []
+        query_vec = self._embeddings.embed_query(query)
+        scored = [
+            (doc, _cosine_similarity(query_vec, vec))
+            for doc, vec in self._records
+        ]
+        scored.sort(key=lambda pair: pair[1], reverse=True)
+        return scored[:k]
+
+
+def memory_vector_store(embeddings: Embeddings | None = None) -> InMemoryVectorStore:
+    """Create an empty InMemoryVectorStore using fake_embeddings() by default."""
+    return InMemoryVectorStore(embeddings or fake_embeddings())
