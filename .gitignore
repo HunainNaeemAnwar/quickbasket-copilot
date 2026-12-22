@@ -18,3 +18,7 @@ logs/
 specs/_example-library-loans/
 specs/_templates/
 specs/README.md
+
+# Phase 2: SQLite database and local Qdrant storage
+db/
+qdrant_data/
