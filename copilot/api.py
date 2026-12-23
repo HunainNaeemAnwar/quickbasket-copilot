@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import secrets
+import time
 import uuid
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
@@ -14,7 +18,14 @@ from pydantic import BaseModel, Field
 
 from copilot.agent import build_agent
 from copilot.cli import _extract_reply_text
-from copilot.config import get_model
+from copilot.config import get_embeddings, get_model, get_vector_client
+from copilot.customer_agent import (
+    build_customer_agent,
+    chat_once,
+    check_login,
+    load_customers,
+)
+from copilot.knowledge import DEFAULT_COLLECTION, HelpSearch
 from copilot.logs import filter_logs, log_event, summarize_logs
 from copilot.store import Store
 from copilot.triage import TicketTriage, triage_message
@@ -62,6 +73,29 @@ class TriageRequest(BaseModel):
     """Incoming customer message payload for POST /triage."""
 
     message: str
+
+
+class CustomerLoginRequest(BaseModel):
+    """Customer login payload for POST /api/login."""
+
+    customer_id: str
+    last4: str
+
+
+class CustomerChatRequest(BaseModel):
+    """Customer chat payload for POST /api/chat."""
+
+    chat_id: str
+    message: str
+
+
+class CustomerChatResponse(BaseModel):
+    """Customer chat response payload for POST /api/chat."""
+
+    chat_id: str
+    reply: str
+    sources: list[str] = Field(default_factory=list)
+    ticket: dict[str, str] | None = None
 
 
 def _extract_pending_approvals(interrupts: list[Any]) -> list[PendingApproval]:
@@ -133,17 +167,112 @@ def _get_or_init_agent(app: FastAPI) -> Any:
     return app.state.agent
 
 
+def _get_or_init_customers(app: FastAPI) -> dict[str, dict[str, Any]]:
+    """Lazily load and cache customer records on app.state."""
+    if app.state.customers is None:
+        app.state.customers = load_customers()
+    return app.state.customers
+
+
+def _get_or_init_search(app: FastAPI) -> HelpSearch:
+    """Lazily initialize and cache HelpSearch on app.state."""
+    if app.state.search is None:
+        collection = os.getenv("PINECONE_INDEX", "").strip() or DEFAULT_COLLECTION
+        min_score_raw = os.getenv("MIN_SCORE", "0.6").strip() or "0.6"
+        app.state.search = HelpSearch(
+            get_vector_client(),
+            get_embeddings(),
+            collection=collection,
+            min_score=float(min_score_raw),
+        )
+    return app.state.search
+
+
+def _get_or_init_desk(app: FastAPI) -> Any:
+    """Lazily initialize and cache TicketDesk on app.state."""
+    if app.state.desk is None:
+        from copilot.tickets import TicketDesk
+
+        db_path = os.getenv("DB_PATH", "db/quickbasket.db").strip() or "db/quickbasket.db"
+        app.state.desk = TicketDesk(db_path=db_path)
+    return app.state.desk
+
+
+def _get_or_init_customer_agent(app: FastAPI) -> Any:
+    """Lazily build and cache the Phase 2 customer assistant agent on app.state."""
+    if app.state.customer_agent is None:
+        app.state.customer_agent = build_customer_agent(
+            _get_or_init_model(app),
+            app.state.store,
+            _get_or_init_desk(app),
+            _get_or_init_search(app),
+            _get_or_init_customers(app),
+            log_path=app.state.log_path,
+        )
+    return app.state.customer_agent
+
+
+def _require_customer_session(
+    app: FastAPI,
+    authorization: str | None,
+) -> tuple[str, dict[str, str]]:
+    """Validate `Authorization: Bearer <token>` and return (token, session_info)."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+    token = authorization.removeprefix("Bearer ").strip()
+    session = app.state.sessions.get(token)
+    if session is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
+    return token, session
+
+
+def _detect_handover_if_available(message: str) -> str | None:
+    """Run Feature 6 detect_handover if copilot.tickets is available."""
+    try:
+        from copilot.tickets import detect_handover
+    except ImportError:
+        return None
+    return detect_handover(message)
+
+
 def create_app(
     model: BaseChatModel | None = None,
     store: Store | None = None,
+    desk: Any = None,
+    search: HelpSearch | None = None,
+    customers: dict[str, dict[str, Any]] | None = None,
     log_path: str | Path = "logs/copilot.jsonl",
+    frontend_origin: str | None = None,
+    max_messages: int | None = None,
 ) -> FastAPI:
-    """Create a FastAPI application with injected store, model, and log path."""
-    app = FastAPI(title="QuickBasket Support Copilot API", version="0.1.0")
+    """Create a FastAPI application with injected dependencies for Phase 1 & Phase 2."""
+    app = FastAPI(title="QuickBasket Support Copilot API", version="0.2.0")
     app.state.model = model
     app.state.store = store or Store()
+    app.state.desk = desk
+    app.state.search = search
+    app.state.customers = customers
     app.state.log_path = Path(log_path)
     app.state.agent = None
+    app.state.customer_agent = None
+    app.state.sessions: dict[str, dict[str, str]] = {}
+    app.state.failed_logins: dict[str, list[float]] = {}
+    app.state.chat_timestamps: dict[str, list[float]] = {}
+
+    if max_messages is None:
+        raw_limit = os.getenv("MAX_MESSAGES_PER_10_MIN", "20").strip() or "20"
+        max_messages = int(raw_limit)
+    app.state.max_messages = max_messages
+
+    origin = frontend_origin if frontend_origin is not None else os.getenv("FRONTEND_ORIGIN", "").strip()
+    if origin:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=[origin],
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -308,6 +437,184 @@ def create_app(
         """Return filtered audit log entries (B5)."""
         entries = filter_logs(app.state.log_path, level=level, event=event, last=last)
         return {"entries": entries}
+
+    # --- Phase 2 Customer Assistant endpoints (A1-A12, G15-G16) ---
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, str]:
+        """Phase 2 customer backend health check (A8)."""
+        return {"status": "ok"}
+
+    @app.post("/api/login")
+    def api_login(req: CustomerLoginRequest) -> dict[str, str]:
+        """Authenticate customer ID + last 4 phone digits and issue session token (A1, A2, G16)."""
+        cid = req.customer_id.strip()
+        now = time.time()
+        window_start = now - 600.0
+        attempts = [t for t in app.state.failed_logins.get(cid, []) if t >= window_start]
+        app.state.failed_logins[cid] = attempts
+        if len(attempts) >= 5:
+            log_event(
+                app.state.log_path,
+                "login",
+                level="WARNING",
+                thread_id="-",
+                customer_id=cid,
+                ok=False,
+                locked=True,
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts. Please try again in 10 minutes.",
+            )
+
+        customers_map = _get_or_init_customers(app)
+        if not check_login(customers_map, cid, req.last4):
+            attempts.append(now)
+            app.state.failed_logins[cid] = attempts
+            log_event(
+                app.state.log_path,
+                "login",
+                level="WARNING",
+                thread_id="-",
+                customer_id=cid,
+                ok=False,
+            )
+            raise HTTPException(status_code=401, detail="Wrong customer ID or digits.")
+
+        app.state.failed_logins.pop(cid, None)
+        token = secrets.token_urlsafe(32)
+        name = str(customers_map[cid].get("name", cid))
+        app.state.sessions[token] = {"customer_id": cid, "name": name}
+        log_event(
+            app.state.log_path,
+            "login",
+            level="INFO",
+            thread_id="-",
+            customer_id=cid,
+            ok=True,
+        )
+        return {"token": token, "customer_id": cid, "name": name}
+
+    @app.post("/api/logout")
+    def api_logout(authorization: Annotated[str | None, Header()] = None) -> dict[str, bool]:
+        """Invalidate the current customer session token (A2)."""
+        token, _ = _require_customer_session(app, authorization)
+        app.state.sessions.pop(token, None)
+        return {"ok": True}
+
+    @app.post("/api/chat", response_model=CustomerChatResponse)
+    def api_chat(
+        req: CustomerChatRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> CustomerChatResponse:
+        """Handle one authenticated customer chat turn with rate limit and handover (A8-A12, G15)."""
+        _, session = _require_customer_session(app, authorization)
+        customer_id = session["customer_id"]
+        thread_id = f"{customer_id}:{req.chat_id}"
+
+        now = time.time()
+        window_start = now - 600.0
+        timestamps = [t for t in app.state.chat_timestamps.get(customer_id, []) if t >= window_start]
+        if len(timestamps) >= app.state.max_messages:
+            log_event(
+                app.state.log_path,
+                "rate_limited",
+                level="WARNING",
+                thread_id=thread_id,
+                customer_id=customer_id,
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="You have sent too many messages. Please wait a few minutes before trying again.",
+            )
+        timestamps.append(now)
+        app.state.chat_timestamps[customer_id] = timestamps
+
+        log_event(
+            app.state.log_path,
+            "message_in",
+            thread_id=thread_id,
+            customer_id=customer_id,
+            text=req.message,
+            chars=len(req.message),
+        )
+
+        handover_ticket: dict[str, str] | None = None
+        handover_reason = _detect_handover_if_available(req.message)
+        if handover_reason is not None:
+            desk_obj = _get_or_init_desk(app)
+            created = desk_obj.create(
+                customer_id=customer_id,
+                reason=handover_reason,
+                summary=req.message.strip()[:200] or handover_reason,
+            )
+            if created.get("ok"):
+                handover_ticket = {
+                    "ticket_id": str(created["ticket_id"]),
+                    "status": str(created.get("status", "open")),
+                }
+                log_event(
+                    app.state.log_path,
+                    "escalated",
+                    thread_id=thread_id,
+                    customer_id=customer_id,
+                    reason=handover_reason,
+                    ticket_id=handover_ticket["ticket_id"],
+                )
+
+        try:
+            agent = _get_or_init_customer_agent(app)
+            result = chat_once(agent, customer_id, req.chat_id, req.message)
+            reply_text = result["reply"]
+            sources = result["sources"]
+            ticket = result["ticket"] or handover_ticket
+        except Exception as exc:
+            log_event(
+                app.state.log_path,
+                "error",
+                level="ERROR",
+                thread_id=thread_id,
+                customer_id=customer_id,
+                where="api.customer_chat",
+                error=str(exc),
+            )
+            reply_text = (
+                "Sorry, something went wrong on our side. "
+                "Please try again or ask to create a support ticket."
+            )
+            sources = []
+            ticket = handover_ticket
+
+        if ticket and ticket["ticket_id"] not in reply_text:
+            reply_text = (
+                f"{reply_text}\n\n"
+                f"Ticket {ticket['ticket_id']} ({ticket['status']}). "
+                "Our team replies within 24 hours."
+            ).strip()
+
+        log_event(
+            app.state.log_path,
+            "message_out",
+            thread_id=thread_id,
+            customer_id=customer_id,
+            text=reply_text,
+        )
+        return CustomerChatResponse(
+            chat_id=req.chat_id,
+            reply=reply_text,
+            sources=sources,
+            ticket=ticket,
+        )
+
+    @app.get("/api/tickets")
+    def api_tickets(
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return only the authenticated customer's own tickets (A8, T10)."""
+        _, session = _require_customer_session(app, authorization)
+        desk_obj = _get_or_init_desk(app)
+        return {"tickets": desk_obj.for_customer(session["customer_id"])}
 
     return app
 

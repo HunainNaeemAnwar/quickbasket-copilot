@@ -274,3 +274,145 @@ def test_B6a_non_ai_endpoints_and_import_need_no_api_key(tmp_path: Path, monkeyp
     assert client.get("/orders/QB-1001").status_code == 200
     assert client.get("/products", params={"q": "rice"}).status_code == 200
     assert client.get("/logs/summary").status_code == 200
+
+
+# --- Phase 2 Customer API tests (A1-A12, G15-G16) ---
+
+
+def _make_customer_client(
+    tmp_path: Path,
+    responses: list[Any] | None = None,
+    max_messages: int = 20,
+) -> tuple[TestClient, Any, Path]:
+    from copilot.customer_agent import load_customers
+    from copilot.knowledge import HelpSearch, build_index
+    from tests.fakes import fake_embeddings, memory_vector_store
+    from tests.test_customer_agent import FakeTicketDesk
+
+    emb = fake_embeddings()
+    vec = memory_vector_store(emb)
+    build_index(vec, emb, collection="quickbasket-help", folder="data/help")
+    search = HelpSearch(vec, emb, collection="quickbasket-help", min_score=0.6)
+    desk = FakeTicketDesk()
+    customers = load_customers("data/customers.json")
+    log_path = tmp_path / "customer_api.jsonl"
+    model = FakeChatModel(responses=list(responses or []))
+
+    app = create_app(
+        model=model,
+        store=Store(today="2026-12-21"),
+        desk=desk,
+        search=search,
+        customers=customers,
+        log_path=log_path,
+        frontend_origin="http://localhost:3000",
+        max_messages=max_messages,
+    )
+    return TestClient(app), desk, log_path
+
+
+def test_A8_api_health_returns_ok(tmp_path: Path) -> None:
+    """A8: GET /api/health returns {"status": "ok"}."""
+    client, _, _ = _make_customer_client(tmp_path)
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok"}
+
+
+def test_A1_A2_api_login_logout_and_uniform_401(tmp_path: Path) -> None:
+    """A1, A2: /api/login issues token, gives identical 401 on bad ID/digits, /api/logout revokes."""
+    client, _, _ = _make_customer_client(tmp_path)
+
+    bad_id = client.post("/api/login", json={"customer_id": "C-999", "last4": "4567"})
+    bad_digits = client.post("/api/login", json={"customer_id": "C-101", "last4": "0000"})
+    assert bad_id.status_code == 401
+    assert bad_digits.status_code == 401
+    assert bad_id.json() == bad_digits.json() == {"detail": "Wrong customer ID or digits."}
+
+    ok = client.post("/api/login", json={"customer_id": "C-101", "last4": "4567"})
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["customer_id"] == "C-101"
+    assert body["name"] == "Ayesha Siddiqui"
+    token = body["token"]
+    assert len(token) >= 16
+
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/tickets", headers=headers).status_code == 200
+
+    logout = client.post("/api/logout", headers=headers)
+    assert logout.status_code == 200
+    assert logout.json() == {"ok": True}
+    assert client.get("/api/tickets", headers=headers).status_code == 401
+
+
+def test_G16_api_login_locks_after_5_failures(tmp_path: Path) -> None:
+    """G16: 5 wrong login attempts for one customer_id lock it with HTTP 429."""
+    client, _, _ = _make_customer_client(tmp_path)
+
+    for _ in range(5):
+        res = client.post("/api/login", json={"customer_id": "C-101", "last4": "0000"})
+        assert res.status_code == 401
+
+    locked = client.post("/api/login", json={"customer_id": "C-101", "last4": "4567"})
+    assert locked.status_code == 429
+
+
+def test_A8_A9_A10_api_chat_and_tickets_require_auth(tmp_path: Path) -> None:
+    """A8-A10: /api/chat and /api/tickets require Bearer token and return structured results."""
+    from tests.fakes import make_tool_call_message
+
+    client, _, _ = _make_customer_client(
+        tmp_path,
+        responses=[
+            make_tool_call_message(
+                "create_ticket",
+                {"summary": "Need human help", "reason": "asked_for_human"},
+                call_id="t1",
+            ),
+            "I have created a ticket for our team.",
+        ],
+    )
+
+    assert client.post("/api/chat", json={"chat_id": "c1", "message": "Hi"}).status_code == 401
+    assert client.get("/api/tickets").status_code == 401
+
+    token = client.post("/api/login", json={"customer_id": "C-101", "last4": "4567"}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    chat_res = client.post(
+        "/api/chat",
+        headers=headers,
+        json={"chat_id": "c1", "message": "Please connect me to support"},
+    )
+    assert chat_res.status_code == 200
+    body = chat_res.json()
+    assert body["chat_id"] == "c1"
+    assert body["ticket"]["ticket_id"] == "T-0001"
+    assert "T-0001" in body["reply"]
+    assert "24 hours" in body["reply"]
+
+    tickets_res = client.get("/api/tickets", headers=headers)
+    assert tickets_res.status_code == 200
+    assert len(tickets_res.json()["tickets"]) == 1
+
+
+def test_G15_A12_api_chat_rate_limit_and_no_token_in_logs(tmp_path: Path) -> None:
+    """G15, A12: Rate limit returns 429, logs customer_id, and never logs session tokens."""
+    client, _, log_path = _make_customer_client(
+        tmp_path,
+        responses=["Reply 1", "Reply 2"],
+        max_messages=2,
+    )
+    token = client.post("/api/login", json={"customer_id": "C-101", "last4": "4567"}).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    assert client.post("/api/chat", headers=headers, json={"chat_id": "c1", "message": "Hi 1"}).status_code == 200
+    assert client.post("/api/chat", headers=headers, json={"chat_id": "c1", "message": "Hi 2"}).status_code == 200
+    limited = client.post("/api/chat", headers=headers, json={"chat_id": "c1", "message": "Hi 3"})
+    assert limited.status_code == 429
+
+    log_text = log_path.read_text(encoding="utf-8")
+    assert token not in log_text
+    assert "rate_limited" in log_text
+    assert "C-101" in log_text
