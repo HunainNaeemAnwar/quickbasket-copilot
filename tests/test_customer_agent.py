@@ -268,3 +268,38 @@ def test_G17_request_refund_limited_to_2_calls_per_thread() -> None:
     assert "limit" in res["reply"].lower()
     # Only 1st paid, 2nd already refunded, 3rd blocked by ToolCallLimitMiddleware (no ticket created)
     assert len(desk.tickets) == 0
+
+
+def test_X4_T6_new_ticket_is_triaged_and_falls_back_safely_on_error(monkeypatch) -> None:
+    """Verify create_ticket runs triage_message and still creates ticket if triage raises."""
+    from copilot.customer_agent import build_customer_agent, chat_once, load_customers
+    from copilot.tickets import TicketDesk
+
+    customers = load_customers("data/customers.json")
+    store = Store(today="2026-12-21")
+    desk = TicketDesk(":memory:")
+    search = _make_search()
+
+    def broken_triage(*_args, **_kwargs):
+        raise RuntimeError("triage model unavailable")
+
+    monkeypatch.setattr("copilot.customer_agent.triage_message", broken_triage)
+
+    model = FakeChatModel(
+        responses=[
+            make_tool_call_message(
+                "create_ticket",
+                {"summary": "Kettle sparked!", "reason": "safety", "order_id": "QB-1001"},
+                call_id="t_safe",
+            ),
+            "We created an urgent ticket for you.",
+        ]
+    )
+    agent = build_customer_agent(model, store, desk, search, customers)
+    res = chat_once(agent, "C-101", "chat-triage", "Kettle sparked on QB-1001")
+
+    assert res["ticket"] is not None
+    saved = desk.get(res["ticket"]["ticket_id"])
+    assert saved is not None
+    assert saved["priority"] == "urgent"
+    assert saved["order_id"] == "QB-1001"

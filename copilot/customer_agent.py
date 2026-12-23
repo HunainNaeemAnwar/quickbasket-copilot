@@ -37,6 +37,7 @@ from copilot.knowledge import HelpSearch
 from copilot.logs import log_event
 from copilot.safety import BLOCKED_REPLY, check_input
 from copilot.store import Store, normalize_order_id
+from copilot.triage import triage_message
 
 CUSTOMER_TOOL_NAMES: list[str] = [
     "search_help",
@@ -122,12 +123,39 @@ def _owned_order_ids(
     return owned
 
 
+def _triage_safely(
+    text: str,
+    model: BaseChatModel | None,
+) -> tuple[str, str | None, str | None, str]:
+    """Run triage_message safely; return (category, priority, order_id, summary) with fallback defaults."""
+    fallback_summary = " ".join(text.split())[:200]
+    if model is None:
+        return "other", None, None, fallback_summary
+    if hasattr(model, "responses"):
+        from copilot.triage import TicketTriage
+
+        queued = getattr(model, "responses", [])
+        if not queued or not isinstance(queued[0], (TicketTriage, dict)):
+            return "other", None, None, fallback_summary
+    try:
+        triaged = triage_message(text, model)
+        return (
+            triaged.category,
+            triaged.priority,
+            triaged.order_id,
+            triaged.summary or fallback_summary,
+        )
+    except Exception:
+        return "other", None, None, fallback_summary
+
+
 def _make_customer_tools(
     store: Store,
     desk: Any,
     search: HelpSearch,
     customers: dict[str, dict[str, Any]],
     log_path: str | Path,
+    model: BaseChatModel | None = None,
 ) -> list[BaseTool]:
     """Build the 8 customer-scoped tools reading customer_id from runtime.context."""
 
@@ -285,10 +313,16 @@ def _make_customer_tools(
         if order_id and (norm_order is None or norm_order not in _owned_order_ids(customers, customer_id)):
             norm_order = None
 
+        t_cat, t_prio, t_order, _ = _triage_safely(summary, model)
+        if norm_order is None and t_order and t_order in _owned_order_ids(customers, customer_id):
+            norm_order = t_order
+
         created = desk.create(
             customer_id=customer_id,
             reason=clean_reason,
             summary=summary,
+            category=t_cat,
+            priority=t_prio,
             order_id=norm_order,
         )
         if created.get("ok"):
@@ -487,7 +521,7 @@ def build_customer_agent(
 ) -> Any:
     """Build and return the authenticated QuickBasket Customer Assistant agent."""
     saver = checkpointer if checkpointer is not None else InMemorySaver()
-    tools = _make_customer_tools(store, desk, search, customers, log_path)
+    tools = _make_customer_tools(store, desk, search, customers, log_path, model=model)
     middleware: list[AgentMiddleware[Any, Any]] = [
         _make_customer_input_guardrail(desk, log_path),
         *_make_pii_detectors(),

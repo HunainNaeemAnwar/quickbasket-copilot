@@ -18,6 +18,7 @@ from copilot.config import get_embeddings, get_model, get_vector_client
 from copilot.knowledge import DEFAULT_COLLECTION, build_index
 from copilot.logs import filter_logs, log_event, summarize_logs
 from copilot.store import Store
+from copilot.tickets import TicketDesk, approve_refund_ticket, reject_refund_ticket
 from copilot.triage import triage_message
 
 DEFAULT_LOG_PATH = Path("logs/copilot.jsonl")
@@ -305,6 +306,35 @@ def build_parser() -> argparse.ArgumentParser:
     rebuild_parser.add_argument("--folder", default="data/help", help="Help center Markdown folder")
     rebuild_parser.add_argument("--index", default=None, help="Target Pinecone index name")
 
+    staff_parser = subparsers.add_parser("staff", help="Staff ticket desk commands")
+    staff_sub = staff_parser.add_subparsers(dest="staff_command", required=True)
+
+    staff_tickets = staff_sub.add_parser("tickets", help="List open tickets (urgent first, then oldest)")
+    staff_tickets.add_argument("--log-path", default=str(DEFAULT_LOG_PATH), help="Path to JSONL log file")
+
+    staff_ticket = staff_sub.add_parser("ticket", help="Show full details of one ticket")
+    staff_ticket.add_argument("ticket_id", help="Ticket ID (e.g. T-0001)")
+    staff_ticket.add_argument("--log-path", default=str(DEFAULT_LOG_PATH), help="Path to JSONL log file")
+
+    staff_reply = staff_sub.add_parser("reply", help="Reply to a ticket (sets status to waiting_on_customer)")
+    staff_reply.add_argument("ticket_id", help="Ticket ID (e.g. T-0001)")
+    staff_reply.add_argument("text", help="Reply text for the customer")
+    staff_reply.add_argument("--log-path", default=str(DEFAULT_LOG_PATH), help="Path to JSONL log file")
+
+    staff_status = staff_sub.add_parser("status", help="Change ticket status")
+    staff_status.add_argument("ticket_id", help="Ticket ID (e.g. T-0001)")
+    staff_status.add_argument("status", help="New status")
+    staff_status.add_argument("--log-path", default=str(DEFAULT_LOG_PATH), help="Path to JSONL log file")
+
+    staff_approve = staff_sub.add_parser("approve", help="Approve and pay a refund ticket")
+    staff_approve.add_argument("ticket_id", help="Ticket ID (e.g. T-0001)")
+    staff_approve.add_argument("--log-path", default=str(DEFAULT_LOG_PATH), help="Path to JSONL log file")
+
+    staff_reject = staff_sub.add_parser("reject", help="Reject a refund ticket with a reason")
+    staff_reject.add_argument("ticket_id", help="Ticket ID (e.g. T-0001)")
+    staff_reject.add_argument("reason", help="Rejection reason for the customer")
+    staff_reject.add_argument("--log-path", default=str(DEFAULT_LOG_PATH), help="Path to JSONL log file")
+
     return parser
 
 
@@ -344,6 +374,105 @@ def main(argv: Sequence[str] | None = None) -> int:
         client = get_vector_client()
         stats = build_index(client, embeddings, collection=index_name, folder=args.folder)
         print(f"Indexed {stats['pages']} pages into {stats['chunks']} chunks (index={index_name}).")
+        return 0
+
+    if args.command == "staff":
+        return _handle_staff_command(args)
+
+    return 1
+
+
+def _handle_staff_command(args: argparse.Namespace) -> int:
+    """Execute a Phase 2 staff desk CLI subcommand (T11, T12)."""
+    load_dotenv()
+    db_path = os.getenv("DB_PATH", "db/quickbasket.db").strip() or "db/quickbasket.db"
+    desk = TicketDesk(db_path=db_path)
+    log_path = getattr(args, "log_path", str(DEFAULT_LOG_PATH))
+
+    if args.staff_command == "tickets":
+        rows = desk.open_tickets()
+        if not rows:
+            print("No open tickets.")
+            return 0
+        for t in rows:
+            print(f"{t['ticket_id']} | {t['priority'].upper():<6} | {t['status']} | {t['customer_id']} | {t['summary']}")
+        return 0
+
+    if args.staff_command == "ticket":
+        ticket = desk.get(args.ticket_id)
+        if ticket is None:
+            print(f"Ticket {args.ticket_id} not found.")
+            return 1
+        print(json.dumps(ticket, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.staff_command == "reply":
+        res = desk.reply(args.ticket_id, args.text)
+        if not res.get("ok"):
+            print(res.get("error", "Failed to reply."))
+            return 1
+        ticket = desk.get(args.ticket_id)
+        log_event(
+            log_path,
+            "ticket_updated",
+            customer_id=ticket["customer_id"] if ticket else None,
+            ticket_id=args.ticket_id.upper(),
+            action="reply",
+            status="waiting_on_customer",
+        )
+        print(f"Replied to {args.ticket_id.upper()} (status: waiting_on_customer).")
+        return 0
+
+    if args.staff_command == "status":
+        res = desk.set_status(args.ticket_id, args.status)
+        if not res.get("ok"):
+            print(res.get("error", "Failed to update status."))
+            return 1
+        ticket = desk.get(args.ticket_id)
+        log_event(
+            log_path,
+            "ticket_updated",
+            customer_id=ticket["customer_id"] if ticket else None,
+            ticket_id=args.ticket_id.upper(),
+            action="status",
+            status=args.status,
+        )
+        print(f"Updated {args.ticket_id.upper()} status to {args.status}.")
+        return 0
+
+    if args.staff_command == "approve":
+        store = Store(db_path=db_path)
+        res = approve_refund_ticket(desk, store, args.ticket_id)
+        if not res.get("ok"):
+            print(res.get("error", "Refund approval failed."))
+            return 1
+        ticket = desk.get(args.ticket_id)
+        log_event(
+            log_path,
+            "refund_paid",
+            customer_id=ticket["customer_id"] if ticket else None,
+            ticket_id=args.ticket_id.upper(),
+            refund_id=res["refund_id"],
+            amount=res["amount"],
+        )
+        print(f"Approved {args.ticket_id.upper()}: {res['refund_id']} (Rs {res['amount']}).")
+        return 0
+
+    if args.staff_command == "reject":
+        res = reject_refund_ticket(desk, args.ticket_id, args.reason)
+        if not res.get("ok"):
+            print(res.get("error", "Refund rejection failed."))
+            return 1
+        ticket = desk.get(args.ticket_id)
+        log_event(
+            log_path,
+            "ticket_updated",
+            customer_id=ticket["customer_id"] if ticket else None,
+            ticket_id=args.ticket_id.upper(),
+            action="reject",
+            status="resolved",
+        )
+        print(f"Rejected {args.ticket_id.upper()} (resolved).")
         return 0
 
     return 1
