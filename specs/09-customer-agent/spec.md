@@ -1,7 +1,7 @@
 # Spec: Customer Agent & Backend API
 
 - Feature: 09 Customer agent and backend (Phase 2, Feature 5)
-- Status: Draft
+- Status: Done
 
 > A spec says WHAT and WHY. No code, file names or libraries.
 
