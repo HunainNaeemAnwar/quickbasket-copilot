@@ -2,17 +2,20 @@
 
 import argparse
 import json
+import os
 import sys
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.types import Command
 
 from copilot.agent import build_agent
-from copilot.config import get_model
+from copilot.config import get_embeddings, get_model, get_vector_client
+from copilot.knowledge import DEFAULT_COLLECTION, build_index
 from copilot.logs import filter_logs, log_event, summarize_logs
 from copilot.store import Store
 from copilot.triage import triage_message
@@ -298,6 +301,10 @@ def build_parser() -> argparse.ArgumentParser:
     triage_parser = subparsers.add_parser("triage", help="Classify a single customer message")
     triage_parser.add_argument("message", help="Customer message to classify")
 
+    rebuild_parser = subparsers.add_parser("rebuild-index", help="Rebuild the help center vector index")
+    rebuild_parser.add_argument("--folder", default="data/help", help="Help center Markdown folder")
+    rebuild_parser.add_argument("--index", default=None, help="Target Pinecone index name")
+
     return parser
 
 
@@ -324,6 +331,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         model = get_model()
         result = triage_message(args.message, model)
         print(result.model_dump_json(indent=2))
+        return 0
+
+    if args.command == "rebuild-index":
+        load_dotenv()
+        index_name = (
+            args.index
+            or os.getenv("PINECONE_INDEX", "").strip()
+            or DEFAULT_COLLECTION
+        )
+        embeddings = get_embeddings()
+        client = get_vector_client()
+        stats = build_index(client, embeddings, collection=index_name, folder=args.folder)
+        print(f"Indexed {stats['pages']} pages into {stats['chunks']} chunks (index={index_name}).")
         return 0
 
     return 1
