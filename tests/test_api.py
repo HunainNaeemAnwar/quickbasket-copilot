@@ -416,3 +416,52 @@ def test_G15_A12_api_chat_rate_limit_and_no_token_in_logs(tmp_path: Path) -> Non
     assert token not in log_text
     assert "rate_limited" in log_text
     assert "C-101" in log_text
+
+
+def test_T4_T9_api_chat_detect_handover_creates_ticket_and_appends_reply(tmp_path: Path) -> None:
+    """T4, T5, T9: POST /api/chat detects handover before agent run and appends ticket confirmation."""
+    from copilot.api import create_app
+    from copilot.customer_agent import load_customers
+    from copilot.knowledge import HelpSearch, build_index
+    from copilot.tickets import TicketDesk
+    from fastapi.testclient import TestClient
+    from tests.fakes import FakeChatModel, fake_embeddings, memory_vector_store
+
+    store = Store(today="2026-12-21")
+    desk = TicketDesk(":memory:")
+    vs = memory_vector_store()
+    emb = fake_embeddings()
+    build_index(vs, emb)
+    search = HelpSearch(vs, emb, min_score=-1.0)
+    app = create_app(
+        model=FakeChatModel(responses=["Our team will reach out shortly."]),
+        store=store,
+        desk=desk,
+        search=search,
+        customers=load_customers("data/customers.json"),
+        log_path=tmp_path / "copilot.jsonl",
+    )
+    client = TestClient(app)
+    token = client.post("/api/login", json={"customer_id": "C-101", "last4": "4567"}).json()["token"]
+
+    res = client.post(
+        "/api/chat",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"chat_id": "c-handover", "message": "Mujhe kisi se baat karni hai please"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ticket"] == {"ticket_id": "T-0001", "status": "open"}
+    assert "T-0001" in body["reply"]
+    assert "Our team replies within 24 hours." in body["reply"]
+
+
+def test_T13_customer_api_has_no_approve_or_status_endpoints(tmp_path: Path) -> None:
+    """T13: Customer API exposes no refund approval or ticket status mutation routes."""
+    from copilot.customer_agent import CUSTOMER_TOOL_NAMES
+
+    client, _, _ = _make_customer_client(tmp_path)
+    assert "approve_refund" not in CUSTOMER_TOOL_NAMES
+    assert "set_status" not in CUSTOMER_TOOL_NAMES
+    assert client.post("/api/tickets/T-0001/approve").status_code in (404, 405)
+    assert client.post("/api/tickets/T-0001/status", json={"status": "resolved"}).status_code in (404, 405)

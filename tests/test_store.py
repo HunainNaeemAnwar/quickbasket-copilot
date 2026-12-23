@@ -437,3 +437,40 @@ def test_R18a_stores_do_not_share_tickets_or_refunds(tmp_path: Path) -> None:
     assert len(store_a.list_tickets()) == 1
     assert store_b.list_refunds() == []
     assert store_b.list_tickets() == []
+
+
+def test_X3_store_persists_refunds_and_tickets_across_restart(tmp_path: Path) -> None:
+    """Verify Store(db_path=...) saves and reloads refunds and Phase 1 tickets across restarts."""
+    db_file = tmp_path / "db" / "quickbasket.db"
+
+    store_1 = Store(data_dir="data", today="2026-12-21", db_path=db_file)
+    r1 = store_1.issue_refund("QB-1001", "G-201", "damaged")
+    t1 = store_1.create_ticket("Missing sugar", "complaint", "high", order_id="QB-1001")
+    assert r1["ok"] is True
+    assert t1 == {"ok": True, "ticket_id": "T-0001"}
+
+    store_2 = Store(data_dir="data", today="2026-12-21", db_path=db_file)
+    assert len(store_2.list_refunds()) == 1
+    assert store_2.list_refunds()[0]["refund_id"] == r1["refund_id"]
+    assert len(store_2.list_tickets()) == 1
+    assert store_2.list_tickets()[0]["ticket_id"] == "T-0001"
+
+    t2 = store_2.create_ticket("Follow-up", "other", "normal")
+    assert t2 == {"ok": True, "ticket_id": "T-0002"}
+
+
+def test_X3_R13_refunded_line_blocked_after_restart(tmp_path: Path) -> None:
+    """Verify an item line refunded before restart cannot be refunded again after restart (R13, X3)."""
+    db_file = tmp_path / "quickbasket.db"
+
+    store_1 = Store(data_dir="data", today="2026-12-21", db_path=db_file)
+    first = store_1.issue_refund("QB-1001", "G-201", "damaged")
+    assert first["ok"] is True
+
+    store_2 = Store(data_dir="data", today="2026-12-21", db_path=db_file)
+    check_again = store_2.check_refund("QB-1001", "G-201", "damaged")
+    assert check_again["eligible"] is False
+    assert "already been refunded" in check_again["message"].lower()
+
+    issue_again = store_2.issue_refund("QB-1001", "G-201", "damaged")
+    assert issue_again["ok"] is False

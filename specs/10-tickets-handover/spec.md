@@ -1,7 +1,7 @@
 # Spec: Tickets, Handover, SQLite Persistence & Staff Desk
 
 - Feature: 10 Tickets, handover, SQLite persistence & staff desk (Phase 2, Feature 6)
-- Status: In Progress
+- Status: Done
 
 > A spec says WHAT and WHY. No code, file names or libraries.
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -61,10 +62,15 @@ def _mask_phone(phone: str) -> str:
 
 
 class Store:
-    """In-memory QuickBasket store backed by read-only JSON catalog/order files."""
+    """QuickBasket store backed by read-only JSON catalog/order files and optional SQLite persistence."""
 
-    def __init__(self, data_dir: str | Path = "data", today: str | None = None) -> None:
-        """Load orders and products from data_dir and initialize empty refunds/tickets."""
+    def __init__(
+        self,
+        data_dir: str | Path = "data",
+        today: str | None = None,
+        db_path: str | Path | None = None,
+    ) -> None:
+        """Load orders and products from data_dir and optionally load/save refunds and tickets in SQLite."""
         base = Path(data_dir)
         orders_raw: list[dict[str, Any]] = json.loads(
             (base / "orders.json").read_text(encoding="utf-8")
@@ -84,6 +90,83 @@ class Store:
         self._refunds: list[dict[str, Any]] = []
         self._refunded_lines: set[tuple[str, str]] = set()
         self._tickets: list[dict[str, Any]] = []
+        self._db_path: str | None = str(db_path) if db_path is not None else None
+        self._conn: sqlite3.Connection | None = None
+        if self._db_path is not None:
+            self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        """Return a SQLite connection (reusing persistent connection for :memory:)."""
+        assert self._db_path is not None
+        if self._db_path == ":memory:":
+            if self._conn is None:
+                self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+                self._conn.row_factory = sqlite3.Row
+            return self._conn
+        conn = sqlite3.connect(self._db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        """Initialize SQLite tables for Store refunds/tickets and load existing rows."""
+        assert self._db_path is not None
+        if self._db_path != ":memory:":
+            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+        conn = self._connect()
+        try:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS store_refunds (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    refund_id TEXT NOT NULL UNIQUE,
+                    order_id TEXT NOT NULL,
+                    sku TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    amount INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS store_tickets (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ticket_id TEXT NOT NULL UNIQUE,
+                    summary TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    priority TEXT NOT NULL,
+                    order_id TEXT
+                )
+                """
+            )
+            conn.commit()
+            for row in conn.execute(
+                "SELECT refund_id, order_id, sku, reason, amount FROM store_refunds ORDER BY seq ASC"
+            ):
+                record = {
+                    "refund_id": row["refund_id"],
+                    "order_id": row["order_id"],
+                    "sku": row["sku"],
+                    "reason": row["reason"],
+                    "amount": int(row["amount"]),
+                }
+                self._refunds.append(record)
+                self._refunded_lines.add((record["order_id"], str(record["sku"]).upper()))
+
+            for row in conn.execute(
+                "SELECT ticket_id, summary, category, priority, order_id FROM store_tickets ORDER BY seq ASC"
+            ):
+                self._tickets.append(
+                    {
+                        "ticket_id": row["ticket_id"],
+                        "summary": row["summary"],
+                        "category": row["category"],
+                        "priority": row["priority"],
+                        "order_id": row["order_id"],
+                    }
+                )
+        finally:
+            if self._db_path != ":memory:":
+                conn.close()
 
     def get_order(self, order_id: str) -> dict[str, Any] | None:
         """Look up an order by ID (any R1 format), masking phone and note PII."""
@@ -254,15 +337,25 @@ class Store:
 
         self._refunded_lines.add((norm_id, canonical_sku.upper()))
         refund_id = f"RF-{len(self._refunds) + 1:04d}"
-        self._refunds.append(
-            {
-                "refund_id": refund_id,
-                "order_id": norm_id,
-                "sku": canonical_sku,
-                "reason": norm_reason,
-                "amount": amount,
-            }
-        )
+        record = {
+            "refund_id": refund_id,
+            "order_id": norm_id,
+            "sku": canonical_sku,
+            "reason": norm_reason,
+            "amount": amount,
+        }
+        self._refunds.append(record)
+        if self._db_path is not None:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO store_refunds (refund_id, order_id, sku, reason, amount) VALUES (?, ?, ?, ?, ?)",
+                    (refund_id, norm_id, canonical_sku, norm_reason, amount),
+                )
+                conn.commit()
+            finally:
+                if self._db_path != ":memory:":
+                    conn.close()
         return {"ok": True, "refund_id": refund_id, "amount": amount}
 
     def list_refunds(self) -> list[dict[str, Any]]:
@@ -308,15 +401,25 @@ class Store:
                 }
 
         ticket_id = f"T-{len(self._tickets) + 1:04d}"
-        self._tickets.append(
-            {
-                "ticket_id": ticket_id,
-                "summary": clean_summary,
-                "category": clean_category,
-                "priority": clean_priority,
-                "order_id": norm_order_id,
-            }
-        )
+        record = {
+            "ticket_id": ticket_id,
+            "summary": clean_summary,
+            "category": clean_category,
+            "priority": clean_priority,
+            "order_id": norm_order_id,
+        }
+        self._tickets.append(record)
+        if self._db_path is not None:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO store_tickets (ticket_id, summary, category, priority, order_id) VALUES (?, ?, ?, ?, ?)",
+                    (ticket_id, clean_summary, clean_category, clean_priority, norm_order_id),
+                )
+                conn.commit()
+            finally:
+                if self._db_path != ":memory:":
+                    conn.close()
         return {"ok": True, "ticket_id": ticket_id}
 
     def list_tickets(self) -> list[dict[str, Any]]:

@@ -20,6 +20,7 @@ from copilot.agent import build_agent
 from copilot.cli import _extract_reply_text
 from copilot.config import get_embeddings, get_model, get_vector_client
 from copilot.customer_agent import (
+    _triage_safely,
     build_customer_agent,
     chat_once,
     check_login,
@@ -248,7 +249,10 @@ def create_app(
     """Create a FastAPI application with injected dependencies for Phase 1 & Phase 2."""
     app = FastAPI(title="QuickBasket Support Copilot API", version="0.2.0")
     app.state.model = model
-    app.state.store = store or Store()
+    if store is None:
+        db_path = os.getenv("DB_PATH", "db/quickbasket.db").strip() or "db/quickbasket.db"
+        store = Store(db_path=db_path)
+    app.state.store = store
     app.state.desk = desk
     app.state.search = search
     app.state.customers = customers
@@ -544,10 +548,15 @@ def create_app(
         handover_reason = _detect_handover_if_available(req.message)
         if handover_reason is not None:
             desk_obj = _get_or_init_desk(app)
+            t_cat, t_prio, t_order, _ = _triage_safely(req.message, app.state.model)
             created = desk_obj.create(
                 customer_id=customer_id,
                 reason=handover_reason,
                 summary=req.message.strip()[:200] or handover_reason,
+                category=t_cat,
+                priority=t_prio,
+                order_id=t_order,
+                chat_summary=req.message,
             )
             if created.get("ok"):
                 handover_ticket = {
@@ -586,7 +595,10 @@ def create_app(
             sources = []
             ticket = handover_ticket
 
-        if ticket and ticket["ticket_id"] not in reply_text:
+        if ticket and (
+            ticket["ticket_id"] not in reply_text
+            or "Our team replies within 24 hours." not in reply_text
+        ):
             reply_text = (
                 f"{reply_text}\n\n"
                 f"Ticket {ticket['ticket_id']} ({ticket['status']}). "
