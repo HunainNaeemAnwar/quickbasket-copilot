@@ -1,7 +1,7 @@
 # Spec: Help Center Knowledge Base (RAG)
 
 - Feature: 08 Knowledge base (Phase 2, Feature 4)
-- Status: Planned
+- Status: Done
 
 > A spec says WHAT and WHY. No code, file names or libraries.
 
