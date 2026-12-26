@@ -1,7 +1,7 @@
 # Spec: Hybrid Search (Keyword + Vector)
 
 - Feature: 15 Hybrid Search (Phase 2 Bonus)
-- Status: Planned
+- Status: Done
 
 > A spec says WHAT and WHY. No code, file names or libraries.
 

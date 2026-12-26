@@ -170,3 +170,136 @@ def test_cli_rebuild_index_prints_pages_and_chunks(
     assert exit_code == 0
     assert "1" in captured.out
     assert len(store._records) == 1
+
+
+def test_H1_hybrid_search_boosts_exact_keyword_match() -> None:
+    """Verify BM25 keyword match boosts exact-term chunk above a higher-vector distractor."""
+    from copilot.knowledge import HelpSearch
+
+    kettle_doc = Document(
+        page_content="Use dry hands when plugging in the QB-KETTLE-2L electric kettle.",
+        metadata={
+            "file": "12-kettle-care.md",
+            "title": "Kettle Care",
+            "heading": "Safety",
+            "source": "Kettle Care › Safety",
+        },
+    )
+    distractor_doc = Document(
+        page_content="General kitchen appliance warranty covers manufacturing defects.",
+        metadata={
+            "file": "11-electronics-warranty.md",
+            "title": "Electronics Warranty",
+            "heading": "Coverage",
+            "source": "Electronics Warranty › Coverage",
+        },
+    )
+
+    class StubVectorStore:
+        def similarity_search_with_score(
+            self, query: str, k: int = 10
+        ) -> list[tuple[Document, float]]:
+            # Distractor has slightly higher vector score, but lacks exact keyword "QB-KETTLE-2L".
+            return [(distractor_doc, 0.72), (kettle_doc, 0.65)]
+
+    search = HelpSearch(
+        StubVectorStore(),
+        fake_embeddings(),
+        collection="quickbasket-help",
+        min_score=0.5,
+        chunks=[kettle_doc, distractor_doc],
+        vector_weight=0.7,
+        keyword_weight=0.3,
+    )
+    result = search.search("QB-KETTLE-2L")
+
+    assert result["found"] is True
+    assert result["error"] is None
+    assert result["results"][0]["file"] == "12-kettle-care.md"
+    assert result["results"][0]["score"] > result["results"][1]["score"]
+
+
+def test_H2_hybrid_search_merges_keyword_candidate_and_caps_at_3() -> None:
+    """Verify hybrid search deduplicates candidates, bounds scores in [0, 1], and caps at 3."""
+    from copilot.knowledge import HelpSearch
+
+    docs = [
+        Document(
+            page_content=f"Policy section {i} about standard delivery fees.",
+            metadata={
+                "file": f"0{i}-policy.md",
+                "title": f"Policy {i}",
+                "heading": "Fees",
+                "source": f"Policy {i} › Fees",
+            },
+        )
+        for i in range(1, 5)
+    ]
+    keyword_only_doc = Document(
+        page_content="Exact CNIC verification is required for high-value electronics.",
+        metadata={
+            "file": "17-privacy.md",
+            "title": "Privacy",
+            "heading": "Verification",
+            "source": "Privacy › Verification",
+        },
+    )
+
+    class StubVectorStore:
+        def similarity_search_with_score(
+            self, query: str, k: int = 10
+        ) -> list[tuple[Document, float]]:
+            return [(d, 0.8 - idx * 0.05) for idx, d in enumerate(docs)]
+
+    search = HelpSearch(
+        StubVectorStore(),
+        fake_embeddings(),
+        min_score=0.2,
+        chunks=[*docs, keyword_only_doc],
+        vector_weight=0.5,
+        keyword_weight=0.5,
+    )
+    result = search.search("CNIC verification")
+
+    assert result["found"] is True
+    assert len(result["results"]) == 3
+    scores = [r["score"] for r in result["results"]]
+    assert all(0.0 <= s <= 1.0 for s in scores)
+    assert scores == sorted(scores, reverse=True)
+    assert result["results"][0]["file"] == "17-privacy.md"
+
+
+def test_H3_hybrid_search_respects_min_score_for_unrelated_query() -> None:
+    """Verify unrelated queries with zero keyword hits still fail min_score cutoff."""
+    from copilot.knowledge import HelpSearch, build_index
+
+    emb = fake_embeddings()
+    store = memory_vector_store(emb)
+    build_index(store, emb, collection="quickbasket-help", folder="data/help")
+
+    search = HelpSearch(store, emb, collection="quickbasket-help", min_score=0.9)
+    result = search.search("quantum entanglement astrophysics nebula")
+
+    assert result == {"found": False, "results": [], "error": None}
+
+
+def test_H4_hybrid_search_handles_missing_folder_gracefully(tmp_path: Path) -> None:
+    """Verify HelpSearch degrades cleanly when the help folder does not exist."""
+    from copilot.knowledge import HelpSearch, build_index
+
+    emb = fake_embeddings()
+    store = memory_vector_store(emb)
+    build_index(store, emb, collection="quickbasket-help", folder="data/help")
+
+    missing = tmp_path / "does-not-exist"
+    search = HelpSearch(
+        store,
+        emb,
+        collection="quickbasket-help",
+        min_score=0.5,
+        folder=missing,
+    )
+    result = search.search("refund policy")
+
+    assert result["error"] is None
+    assert isinstance(result["found"], bool)
