@@ -465,3 +465,230 @@ def test_T13_customer_api_has_no_approve_or_status_endpoints(tmp_path: Path) -> 
     assert "set_status" not in CUSTOMER_TOOL_NAMES
     assert client.post("/api/tickets/T-0001/approve").status_code in (404, 405)
     assert client.post("/api/tickets/T-0001/status", json={"status": "resolved"}).status_code in (404, 405)
+
+
+# --- Bonus Feature 14: Password-Protected Staff Web API tests (ST1-ST7) ---
+
+
+def _make_staff_client(
+    tmp_path: Path,
+    staff_password: str | None = "staff-secret-123",
+    today: str = "2026-12-21",
+) -> tuple[TestClient, Any, Store, Path]:
+    from copilot.customer_agent import load_customers
+    from copilot.tickets import TicketDesk
+
+    desk = TicketDesk(":memory:")
+    store = Store(today=today)
+    log_path = tmp_path / "staff_api.jsonl"
+    app = create_app(
+        model=FakeChatModel(responses=[]),
+        store=store,
+        desk=desk,
+        customers=load_customers("data/customers.json"),
+        log_path=log_path,
+        staff_password=staff_password,
+    )
+    return TestClient(app), desk, store, log_path
+
+
+def test_ST1_staff_login_logout_and_lockout(tmp_path: Path, monkeypatch) -> None:
+    """ST1: Staff login enforces configured password, 401/503/429, and logout revokes token."""
+    monkeypatch.delenv("STAFF_PASSWORD", raising=False)
+    unconfigured_client, _, _, _ = _make_staff_client(tmp_path, staff_password="")
+    assert (
+        unconfigured_client.post("/api/staff/login", json={"password": "any"}).status_code
+        == 503
+    )
+
+    client, _, _, log_path = _make_staff_client(tmp_path, staff_password="qb-staff-pass")
+    assert client.get("/api/staff/tickets").status_code == 401
+
+    for _ in range(5):
+        bad = client.post("/api/staff/login", json={"password": "wrong"})
+        assert bad.status_code == 401
+
+    locked = client.post("/api/staff/login", json={"password": "qb-staff-pass"})
+    assert locked.status_code == 429
+
+    # Fresh client for valid login + logout
+    client2, _, _, log_path2 = _make_staff_client(
+        tmp_path / "fresh", staff_password="qb-staff-pass"
+    )
+    ok = client2.post("/api/staff/login", json={"password": "qb-staff-pass"})
+    assert ok.status_code == 200
+    token = ok.json()["token"]
+    assert len(token) >= 16
+
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client2.get("/api/staff/tickets", headers=headers).status_code == 200
+
+    logout = client2.post("/api/staff/logout", headers=headers)
+    assert logout.status_code == 200
+    assert logout.json() == {"ok": True}
+    assert client2.get("/api/staff/tickets", headers=headers).status_code == 401
+
+    logs_text = log_path.read_text(encoding="utf-8") + log_path2.read_text(encoding="utf-8")
+    assert "qb-staff-pass" not in logs_text
+    assert token not in logs_text
+
+
+def test_ST2_staff_and_customer_tokens_are_isolated(tmp_path: Path) -> None:
+    """ST2: Customer tokens cannot access /api/staff/* and staff tokens cannot access /api/tickets."""
+    client, _, _, _ = _make_staff_client(tmp_path, staff_password="qb-staff-pass")
+    cust_token = client.post(
+        "/api/login", json={"customer_id": "C-101", "last4": "4567"}
+    ).json()["token"]
+    staff_token = client.post(
+        "/api/staff/login", json={"password": "qb-staff-pass"}
+    ).json()["token"]
+
+    assert (
+        client.get(
+            "/api/staff/tickets", headers={"Authorization": f"Bearer {cust_token}"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.get(
+            "/api/tickets", headers={"Authorization": f"Bearer {staff_token}"}
+        ).status_code
+        == 401
+    )
+
+
+def test_ST3_ST4_staff_tickets_overdue_first_and_detail(tmp_path: Path) -> None:
+    """ST3, ST4: Staff ticket list is overdue-first with SLA fields and detail includes full context."""
+    client, desk, _, _ = _make_staff_client(tmp_path)
+    t_urgent = desk.create(
+        customer_id="C-101",
+        reason="safety",
+        summary="Urgent recent",
+        priority="urgent",
+    )["ticket_id"]
+    t_normal = desk.create(
+        customer_id="C-102",
+        reason="not_found",
+        summary="Old overdue normal",
+        priority="normal",
+        order_id="QB-1002",
+        chat_summary="Customer asked about delayed rice",
+    )["ticket_id"]
+    desk.add_note(t_normal, "Internal check pending")
+    conn = desk._connect()
+    conn.execute(
+        "UPDATE tickets SET created_at = ? WHERE ticket_id = ?",
+        ("2020-01-01T00:00:00+00:00", t_normal),
+    )
+    conn.commit()
+
+    token = client.post(
+        "/api/staff/login", json={"password": "staff-secret-123"}
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    res = client.get("/api/staff/tickets", headers=headers)
+    assert res.status_code == 200
+    tickets = res.json()["tickets"]
+    assert [t["ticket_id"] for t in tickets] == [t_normal, t_urgent]
+    assert tickets[0]["is_overdue"] is True
+    assert tickets[0]["sla_hours"] == 24
+
+    detail = client.get(f"/api/staff/tickets/{t_normal}", headers=headers)
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["ticket_id"] == t_normal
+    assert body["internal_note"] == "Internal check pending"
+    assert body["chat_summary"] == "Customer asked about delayed rice"
+    assert body["sla_hours"] == 24
+    assert body["is_overdue"] is True
+
+    assert client.get("/api/staff/tickets/T-9999", headers=headers).status_code == 404
+
+
+def test_ST5_ST6_ST7_staff_reply_status_and_refund_approve_reject(tmp_path: Path) -> None:
+    """ST5-ST7: Staff can reply, change status, approve valid refund, and reject refund."""
+    client, desk, store, log_path = _make_staff_client(tmp_path, today="2026-12-21")
+    token = client.post(
+        "/api/staff/login", json={"password": "staff-secret-123"}
+    ).json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Valid refund ticket (QB-1003, E-401 Rs 6500, not_working)
+    t_refund = desk.create(
+        customer_id="C-101",
+        reason="refund_review",
+        summary="Refund review for E-401 on QB-1003",
+        category="refund",
+        order_id="QB-1003",
+        refund={"sku": "E-401", "amount": 6500, "refund_reason": "not_working"},
+    )["ticket_id"]
+
+    # Reply
+    bad_reply = client.post(
+        f"/api/staff/tickets/{t_refund}/reply", headers=headers, json={"text": "   "}
+    )
+    assert bad_reply.status_code == 400
+
+    ok_reply = client.post(
+        f"/api/staff/tickets/{t_refund}/reply",
+        headers=headers,
+        json={"text": "Checking your spoiled milk order QB-1001."},
+    )
+    assert ok_reply.status_code == 200
+    assert ok_reply.json()["status"] == "waiting_on_customer"
+    assert ok_reply.json()["staff_reply"] == "Checking your spoiled milk order QB-1001."
+
+    # Status change (valid + invalid)
+    bad_status = client.post(
+        f"/api/staff/tickets/{t_refund}/status",
+        headers=headers,
+        json={"status": "closed"},
+    )
+    assert bad_status.status_code == 400
+
+    ok_status = client.post(
+        f"/api/staff/tickets/{t_refund}/status",
+        headers=headers,
+        json={"status": "in_progress"},
+    )
+    assert ok_status.status_code == 200
+    assert ok_status.json()["status"] == "in_progress"
+
+    # Approve refund
+    approved = client.post(f"/api/staff/tickets/{t_refund}/approve", headers=headers)
+    assert approved.status_code == 200
+    app_body = approved.json()
+    assert app_body["ok"] is True
+    assert app_body["amount"] == 6500
+    assert app_body["ticket"]["status"] == "resolved"
+    assert len(store.list_refunds()) == 1
+
+    # Second ticket for reject
+    t_reject = desk.create(
+        customer_id="C-102",
+        reason="refund_review",
+        summary="Late refund request",
+        category="refund",
+        order_id="QB-1002",
+        refund={"sku": "SKU-201", "amount": 500, "refund_reason": "changed_mind"},
+    )["ticket_id"]
+
+    bad_reject = client.post(
+        f"/api/staff/tickets/{t_reject}/reject", headers=headers, json={"reason": ""}
+    )
+    assert bad_reject.status_code == 400
+
+    ok_reject = client.post(
+        f"/api/staff/tickets/{t_reject}/reject",
+        headers=headers,
+        json={"reason": "Fresh item outside 24h window"},
+    )
+    assert ok_reject.status_code == 200
+    assert ok_reject.json()["ok"] is True
+    assert ok_reject.json()["ticket"]["status"] == "resolved"
+    assert "Fresh item outside 24h window" in ok_reject.json()["ticket"]["staff_reply"]
+
+    logs_text = log_path.read_text(encoding="utf-8")
+    assert "staff-secret-123" not in logs_text
+    assert token not in logs_text

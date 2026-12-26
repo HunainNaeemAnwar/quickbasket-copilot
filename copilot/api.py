@@ -29,6 +29,7 @@ from copilot.customer_agent import (
 from copilot.knowledge import DEFAULT_COLLECTION, HelpSearch
 from copilot.logs import filter_logs, log_event, summarize_logs
 from copilot.store import Store
+from copilot.tickets import approve_refund_ticket, reject_refund_ticket
 from copilot.triage import TicketTriage, triage_message
 
 
@@ -97,6 +98,30 @@ class CustomerChatResponse(BaseModel):
     reply: str
     sources: list[str] = Field(default_factory=list)
     ticket: dict[str, str] | None = None
+
+
+class StaffLoginRequest(BaseModel):
+    """Staff login payload for POST /api/staff/login."""
+
+    password: str
+
+
+class StaffReplyRequest(BaseModel):
+    """Staff reply payload for POST /api/staff/tickets/{ticket_id}/reply."""
+
+    text: str
+
+
+class StaffStatusRequest(BaseModel):
+    """Staff status update payload for POST /api/staff/tickets/{ticket_id}/status."""
+
+    status: str
+
+
+class StaffRejectRequest(BaseModel):
+    """Staff refund rejection payload for POST /api/staff/tickets/{ticket_id}/reject."""
+
+    reason: str
 
 
 def _extract_pending_approvals(interrupts: list[Any]) -> list[PendingApproval]:
@@ -213,18 +238,34 @@ def _get_or_init_customer_agent(app: FastAPI) -> Any:
     return app.state.customer_agent
 
 
+def _require_bearer_session(
+    sessions: dict[str, dict[str, str]],
+    authorization: str | None,
+) -> tuple[str, dict[str, str]]:
+    """Validate `Authorization: Bearer <token>` against a session store."""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+    token = authorization.removeprefix("Bearer ").strip()
+    session = sessions.get(token)
+    if session is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
+    return token, session
+
+
 def _require_customer_session(
     app: FastAPI,
     authorization: str | None,
 ) -> tuple[str, dict[str, str]]:
-    """Validate `Authorization: Bearer <token>` and return (token, session_info)."""
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Not authenticated.")
-    token = authorization.removeprefix("Bearer ").strip()
-    session = app.state.sessions.get(token)
-    if session is None:
-        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
-    return token, session
+    """Validate customer `Authorization: Bearer <token>` and return (token, session_info)."""
+    return _require_bearer_session(app.state.sessions, authorization)
+
+
+def _require_staff_session(
+    app: FastAPI,
+    authorization: str | None,
+) -> tuple[str, dict[str, str]]:
+    """Validate staff `Authorization: Bearer <token>` and return (token, session_info)."""
+    return _require_bearer_session(app.state.staff_sessions, authorization)
 
 
 def _detect_handover_if_available(message: str) -> str | None:
@@ -245,6 +286,7 @@ def create_app(
     log_path: str | Path = "logs/copilot.jsonl",
     frontend_origin: str | None = None,
     max_messages: int | None = None,
+    staff_password: str | None = None,
 ) -> FastAPI:
     """Create a FastAPI application with injected dependencies for Phase 1 & Phase 2."""
     app = FastAPI(title="QuickBasket Support Copilot API", version="0.2.0")
@@ -262,6 +304,13 @@ def create_app(
     app.state.sessions: dict[str, dict[str, str]] = {}
     app.state.failed_logins: dict[str, list[float]] = {}
     app.state.chat_timestamps: dict[str, list[float]] = {}
+    app.state.staff_sessions: dict[str, dict[str, str]] = {}
+    app.state.staff_failed_logins: list[float] = []
+    app.state.staff_password = (
+        staff_password
+        if staff_password is not None
+        else os.getenv("STAFF_PASSWORD", "").strip()
+    )
 
     if max_messages is None:
         raw_limit = os.getenv("MAX_MESSAGES_PER_10_MIN", "20").strip() or "20"
@@ -627,6 +676,206 @@ def create_app(
         _, session = _require_customer_session(app, authorization)
         desk_obj = _get_or_init_desk(app)
         return {"tickets": desk_obj.for_customer(session["customer_id"])}
+
+    # --- Bonus Feature 14: Password-Protected Staff Web API (ST1-ST7) ---
+
+    @app.post("/api/staff/login")
+    def api_staff_login(req: StaffLoginRequest) -> dict[str, str]:
+        """Authenticate staff using configured STAFF_PASSWORD and issue a staff token (ST1)."""
+        configured = app.state.staff_password
+        if not configured:
+            raise HTTPException(
+                status_code=503,
+                detail="Staff login is not configured. Set STAFF_PASSWORD in backend settings.",
+            )
+
+        now = time.time()
+        window_start = now - 600.0
+        attempts = [t for t in app.state.staff_failed_logins if t >= window_start]
+        app.state.staff_failed_logins = attempts
+        if len(attempts) >= 5:
+            log_event(
+                app.state.log_path,
+                "staff_login",
+                level="WARNING",
+                thread_id="-",
+                ok=False,
+                locked=True,
+            )
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed staff login attempts. Please try again in 10 minutes.",
+            )
+
+        if not secrets.compare_digest(req.password, configured):
+            attempts.append(now)
+            app.state.staff_failed_logins = attempts
+            log_event(
+                app.state.log_path,
+                "staff_login",
+                level="WARNING",
+                thread_id="-",
+                ok=False,
+            )
+            raise HTTPException(status_code=401, detail="Wrong staff password.")
+
+        app.state.staff_failed_logins = []
+        token = secrets.token_urlsafe(32)
+        app.state.staff_sessions[token] = {"role": "staff"}
+        log_event(
+            app.state.log_path,
+            "staff_login",
+            level="INFO",
+            thread_id="-",
+            ok=True,
+        )
+        return {"token": token, "role": "staff"}
+
+    @app.post("/api/staff/logout")
+    def api_staff_logout(
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, bool]:
+        """Invalidate the current staff session token (ST2)."""
+        token, _ = _require_staff_session(app, authorization)
+        app.state.staff_sessions.pop(token, None)
+        return {"ok": True}
+
+    @app.get("/api/staff/tickets")
+    def api_staff_tickets(
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return open tickets ordered overdue-first with SLA metadata (ST3)."""
+        _require_staff_session(app, authorization)
+        desk_obj = _get_or_init_desk(app)
+        return {"tickets": desk_obj.open_tickets()}
+
+    @app.get("/api/staff/tickets/{ticket_id}")
+    def api_staff_ticket_detail(
+        ticket_id: str,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        """Return full staff details for a single ticket (ST4)."""
+        _require_staff_session(app, authorization)
+        desk_obj = _get_or_init_desk(app)
+        ticket = desk_obj.get(ticket_id)
+        if ticket is None:
+            raise HTTPException(status_code=404, detail="Ticket not found.")
+        return ticket
+
+    @app.post("/api/staff/tickets/{ticket_id}/reply")
+    def api_staff_ticket_reply(
+        ticket_id: str,
+        req: StaffReplyRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        """Save a staff reply on a ticket and move it to waiting_on_customer (ST5)."""
+        _require_staff_session(app, authorization)
+        text = req.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="Reply text cannot be empty.")
+        desk_obj = _get_or_init_desk(app)
+        res = desk_obj.reply(ticket_id, text)
+        if not res.get("ok"):
+            status_code = 404 if "not found" in str(res.get("error", "")).lower() else 400
+            raise HTTPException(status_code=status_code, detail=str(res.get("error", "Reply failed.")))
+        log_event(
+            app.state.log_path,
+            "staff_reply",
+            thread_id="-",
+            ticket_id=ticket_id,
+            text=text,
+        )
+        return desk_obj.get(ticket_id)
+
+    @app.post("/api/staff/tickets/{ticket_id}/status")
+    def api_staff_ticket_status(
+        ticket_id: str,
+        req: StaffStatusRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        """Update a ticket's status following T3 transition rules (ST5)."""
+        _require_staff_session(app, authorization)
+        desk_obj = _get_or_init_desk(app)
+        res = desk_obj.set_status(ticket_id, req.status.strip())
+        if not res.get("ok"):
+            status_code = 404 if "not found" in str(res.get("error", "")).lower() else 400
+            raise HTTPException(
+                status_code=status_code,
+                detail=str(res.get("error", "Status update failed.")),
+            )
+        log_event(
+            app.state.log_path,
+            "staff_status",
+            thread_id="-",
+            ticket_id=ticket_id,
+            status=req.status.strip(),
+        )
+        return desk_obj.get(ticket_id)
+
+    @app.post("/api/staff/tickets/{ticket_id}/approve")
+    def api_staff_ticket_approve(
+        ticket_id: str,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        """Approve a refund ticket via Store.issue_refund and resolve it (ST6)."""
+        _require_staff_session(app, authorization)
+        desk_obj = _get_or_init_desk(app)
+        res = approve_refund_ticket(desk_obj, app.state.store, ticket_id)
+        if not res.get("ok"):
+            status_code = 404 if "not found" in str(res.get("error", "")).lower() else 400
+            raise HTTPException(
+                status_code=status_code,
+                detail=str(res.get("error", "Refund approval failed.")),
+            )
+        log_event(
+            app.state.log_path,
+            "approval",
+            thread_id="-",
+            tool="approve_refund_ticket",
+            ticket_id=ticket_id,
+            decision="approve",
+            refund_id=res.get("refund_id"),
+            amount=res.get("amount"),
+        )
+        return {
+            "ok": True,
+            "refund_id": res["refund_id"],
+            "amount": res["amount"],
+            "ticket": desk_obj.get(ticket_id),
+        }
+
+    @app.post("/api/staff/tickets/{ticket_id}/reject")
+    def api_staff_ticket_reject(
+        ticket_id: str,
+        req: StaffRejectRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, Any]:
+        """Reject a refund ticket with a reason and resolve it (ST6)."""
+        _require_staff_session(app, authorization)
+        reason = req.reason.strip()
+        if not reason:
+            raise HTTPException(status_code=400, detail="Rejection reason cannot be empty.")
+        desk_obj = _get_or_init_desk(app)
+        res = reject_refund_ticket(desk_obj, ticket_id, reason)
+        if not res.get("ok"):
+            status_code = 404 if "not found" in str(res.get("error", "")).lower() else 400
+            raise HTTPException(
+                status_code=status_code,
+                detail=str(res.get("error", "Refund rejection failed.")),
+            )
+        log_event(
+            app.state.log_path,
+            "approval",
+            thread_id="-",
+            tool="reject_refund_ticket",
+            ticket_id=ticket_id,
+            decision="reject",
+            reason=reason,
+        )
+        return {
+            "ok": True,
+            "ticket": desk_obj.get(ticket_id),
+        }
 
     return app
 
