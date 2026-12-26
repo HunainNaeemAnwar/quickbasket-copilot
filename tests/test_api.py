@@ -692,3 +692,114 @@ def test_ST5_ST6_ST7_staff_reply_status_and_refund_approve_reject(tmp_path: Path
     logs_text = log_path.read_text(encoding="utf-8")
     assert "staff-secret-123" not in logs_text
     assert token not in logs_text
+
+
+def _parse_sse(raw_text: str) -> list[tuple[str, dict[str, Any]]]:
+    """Parse SSE event/data blocks into (event_name, json_payload) pairs."""
+    import json
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    for block in raw_text.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].strip())
+        if data_lines:
+            events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_SR1_SR2_SR3_SR4_api_chat_stream_sse_auth_ratelimit_and_handover(tmp_path: Path) -> None:
+    """SR1-SR4: POST /api/chat/stream enforces auth/rate-limit, streams tokens + done, and appends T9 ticket footer."""
+    client, desk, log_path = _make_customer_client(
+        tmp_path,
+        responses=[
+            "Hello! I can help with your QuickBasket order.",
+            "I am connecting you to a team member.",
+        ],
+        max_messages=2,
+    )
+
+    # SR2: Unauthenticated -> 401
+    unauth = client.post(
+        "/api/chat/stream",
+        json={"chat_id": "c1", "message": "Hi"},
+    )
+    assert unauth.status_code == 401
+
+    login_res = client.post("/api/login", json={"customer_id": "C-101", "last4": "4567"})
+    assert login_res.status_code == 200
+    token = login_res.json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # SR3: Normal streamed reply
+    with client.stream(
+        "POST",
+        "/api/chat/stream",
+        headers=headers,
+        json={"chat_id": "c1", "message": "Hi there"},
+    ) as res:
+        assert res.status_code == 200
+        assert "text/event-stream" in res.headers.get("content-type", "")
+        raw_sse = "".join(res.iter_text())
+
+    events = _parse_sse(raw_sse)
+    tokens = "".join(payload["text"] for name, payload in events if name == "token")
+    done_payloads = [payload for name, payload in events if name == "done"]
+    assert len(done_payloads) == 1
+    done = done_payloads[0]
+    assert "Hello! I can help with your QuickBasket order." in tokens
+    assert done["chat_id"] == "c1"
+    assert done["reply"] == "Hello! I can help with your QuickBasket order."
+    assert done["ticket"] is None
+
+    # SR4: Handover triggers ticket + T9 footer in streamed text and done payload
+    with client.stream(
+        "POST",
+        "/api/chat/stream",
+        headers=headers,
+        json={"chat_id": "c1", "message": "I want to talk to a human please"},
+    ) as res2:
+        assert res2.status_code == 200
+        raw_sse_2 = "".join(res2.iter_text())
+
+    events_2 = _parse_sse(raw_sse_2)
+    tokens_2 = "".join(payload["text"] for name, payload in events_2 if name == "token")
+    done_2 = [payload for name, payload in events_2 if name == "done"][0]
+    assert done_2["ticket"] is not None
+    assert done_2["ticket"]["ticket_id"] == "T-0001"
+    assert "T-0001" in done_2["reply"]
+    assert "Our team replies within 24 hours." in done_2["reply"]
+    assert "T-0001" in tokens_2
+    assert len(desk.tickets) == 1
+
+    # SR2: 3rd message within 10 min hits G15 rate limit -> 429 before streaming
+    limited = client.post(
+        "/api/chat/stream",
+        headers=headers,
+        json={"chat_id": "c1", "message": "One more"},
+    )
+    assert limited.status_code == 429
+
+    # SR1: Existing POST /api/chat still works as JSON (with higher limit)
+    client_json, _, _ = _make_customer_client(tmp_path / "json_check", responses=["JSON reply ok"])
+    tok_json = client_json.post(
+        "/api/login", json={"customer_id": "C-101", "last4": "4567"}
+    ).json()["token"]
+    json_res = client_json.post(
+        "/api/chat",
+        headers={"Authorization": f"Bearer {tok_json}"},
+        json={"chat_id": "c2", "message": "Check JSON"},
+    )
+    assert json_res.status_code == 200
+    assert json_res.json()["reply"] == "JSON reply ok"
+
+    logs_text = log_path.read_text(encoding="utf-8")
+    assert "message_in" in logs_text
+    assert "message_out" in logs_text
+    assert token not in logs_text

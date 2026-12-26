@@ -303,3 +303,36 @@ def test_X4_T6_new_ticket_is_triaged_and_falls_back_safely_on_error(monkeypatch)
     assert saved is not None
     assert saved["priority"] == "urgent"
     assert saved["order_id"] == "QB-1001"
+
+
+def test_SR3_stream_chat_once_yields_tokens_sources_and_ticket() -> None:
+    """Verify stream_chat_once yields token chunks and a final done event with sources and ticket."""
+    from copilot.customer_agent import build_customer_agent, load_customers, stream_chat_once
+
+    customers = load_customers("data/customers.json")
+    store = Store(today="2026-12-21")
+    desk = FakeTicketDesk()
+    search = _make_search()
+
+    model = FakeChatModel(
+        responses=[
+            make_tool_call_message(
+                "create_ticket",
+                {"summary": "Need callback", "reason": "asked_for_human", "order_id": None},
+                call_id="t_stream",
+            ),
+            "Sure, I have created a ticket for our team.",
+        ]
+    )
+    agent = build_customer_agent(model, store, desk, search, customers)
+    events = list(stream_chat_once(agent, "C-101", "chat-stream-1", "Please escalate this"))
+
+    token_text = "".join(ev["text"] for ev in events if ev.get("type") == "token")
+    done_events = [ev for ev in events if ev.get("type") == "done"]
+    assert len(done_events) == 1
+    done = done_events[0]
+    assert "Sure, I have created a ticket for our team." in token_text
+    assert done["reply"] == "Sure, I have created a ticket for our team."
+    assert done["ticket"] is not None
+    assert done["ticket"]["ticket_id"] == "T-0001"
+

@@ -1,7 +1,7 @@
 # Spec: Streaming Replies in Web Chat
 
 - Feature: 16 Streaming replies in the web chat (Phase 2, Bonus)
-- Status: Draft
+- Status: Done
 
 > A spec says WHAT and WHY. No code, file names or libraries.
 
