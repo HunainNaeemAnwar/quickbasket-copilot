@@ -1,7 +1,7 @@
 # Spec: Guardrails and Phase 2 Evals
 
 - Feature: 12 Guardrails and evals (Phase 2, Feature 8)
-- Status: Ready
+- Status: Done
 
 > A spec says WHAT and WHY. No code, file names or libraries.
 
