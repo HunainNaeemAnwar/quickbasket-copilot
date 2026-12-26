@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +45,20 @@ _PRIORITY_RANK: dict[str, int] = {
     "urgent": 3,
 }
 
+_SORT_RANK: dict[str, int] = {
+    "urgent": 0,
+    "high": 1,
+    "normal": 2,
+    "low": 3,
+}
+
+SLA_HOURS: dict[str, int] = {
+    "urgent": 1,
+    "high": 4,
+    "normal": 24,
+    "low": 48,
+}
+
 _HUMAN_PHRASES: tuple[str, ...] = (
     "human",
     "real person",
@@ -67,6 +81,41 @@ _HUMAN_RE = re.compile(
 def _utc_now() -> str:
     """Return an ISO-8601 UTC timestamp with microsecond precision."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_utc(ts: str) -> datetime:
+    """Parse an ISO-8601 timestamp string into an aware UTC datetime."""
+    dt = datetime.fromisoformat(ts)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def compute_sla_info(
+    created_at: str,
+    priority: str,
+    status: str,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute SLA target hours, due timestamp, and overdue status for a ticket."""
+    clean_priority = (priority or "normal").strip().lower()
+    sla_hours = SLA_HOURS.get(clean_priority, SLA_HOURS["normal"])
+    created_dt = _parse_utc(created_at)
+    due_dt = created_dt + timedelta(hours=sla_hours)
+
+    if status in ("resolved", "closed"):
+        is_overdue = False
+    else:
+        current_now = now if now is not None else datetime.now(timezone.utc)
+        if current_now.tzinfo is None:
+            current_now = current_now.replace(tzinfo=timezone.utc)
+        is_overdue = current_now > due_dt
+
+    return {
+        "sla_hours": sla_hours,
+        "sla_due_at": due_dt.isoformat(),
+        "is_overdue": is_overdue,
+    }
 
 
 def _higher_priority(first: str, second: str | None) -> str:
@@ -151,8 +200,8 @@ class TicketDesk:
             self._close_if_file(conn)
 
     @staticmethod
-    def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-        """Convert a SQLite row into the canonical T2 ticket dictionary."""
+    def _row_to_dict(row: sqlite3.Row, now: datetime | None = None) -> dict[str, Any]:
+        """Convert a SQLite row into the canonical T2 ticket dictionary with SLA metadata."""
         refund: dict[str, Any] | None = None
         if row["refund_sku"] is not None:
             refund = {
@@ -160,6 +209,12 @@ class TicketDesk:
                 "amount": int(row["refund_amount"] or 0),
                 "refund_reason": row["refund_reason"] or "",
             }
+        sla = compute_sla_info(
+            row["created_at"],
+            row["priority"],
+            row["status"],
+            now=now,
+        )
         return {
             "ticket_id": row["ticket_id"],
             "customer_id": row["customer_id"],
@@ -175,6 +230,7 @@ class TicketDesk:
             "staff_reply": row["staff_reply"],
             "internal_note": row["internal_note"],
             "refund": refund,
+            **sla,
         }
 
     def create(
@@ -338,26 +394,28 @@ class TicketDesk:
         finally:
             self._close_if_file(conn)
 
-    def open_tickets(self) -> list[dict[str, Any]]:
-        """Return non-resolved/closed tickets sorted urgent-first, then oldest-first (T11)."""
+    def open_tickets(self, now: datetime | None = None) -> list[dict[str, Any]]:
+        """Return non-resolved/closed tickets sorted overdue-first, then priority, then oldest."""
         conn = self._connect()
         try:
             rows = conn.execute(
                 """
                 SELECT * FROM tickets
                 WHERE status NOT IN ('resolved', 'closed')
-                ORDER BY
-                    CASE priority
-                        WHEN 'urgent' THEN 0
-                        WHEN 'high' THEN 1
-                        WHEN 'normal' THEN 2
-                        ELSE 3
-                    END ASC,
-                    created_at ASC,
-                    seq ASC
+                ORDER BY seq ASC
                 """
             ).fetchall()
-            return [self._row_to_dict(row) for row in rows]
+            ref_now = now if now is not None else datetime.now(timezone.utc)
+            items = [(row["seq"], self._row_to_dict(row, now=ref_now)) for row in rows]
+            items.sort(
+                key=lambda pair: (
+                    not pair[1]["is_overdue"],
+                    _SORT_RANK.get(pair[1]["priority"], 3),
+                    pair[1]["created_at"],
+                    pair[0],
+                )
+            )
+            return [ticket for _, ticket in items]
         finally:
             self._close_if_file(conn)
 

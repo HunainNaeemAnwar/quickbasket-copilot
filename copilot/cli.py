@@ -395,7 +395,12 @@ def _handle_staff_command(args: argparse.Namespace) -> int:
             print("No open tickets.")
             return 0
         for t in rows:
-            print(f"{t['ticket_id']} | {t['priority'].upper():<6} | {t['status']} | {t['customer_id']} | {t['summary']}")
+            overdue_tag = " [OVERDUE]" if t.get("is_overdue") else ""
+            sla_tag = f"SLA:{t.get('sla_hours', 24)}h"
+            print(
+                f"{t['ticket_id']} | {t['priority'].upper():<6} | {sla_tag}{overdue_tag} | "
+                f"{t['status']} | {t['customer_id']} | {t['summary']}"
+            )
         return 0
 
     if args.staff_command == "ticket":
