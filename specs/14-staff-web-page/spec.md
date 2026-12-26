@@ -1,7 +1,7 @@
 # Spec: Staff Web Page (Password-Protected)
 
 - Feature: 14 Staff web page (Phase 2, Bonus)
-- Status: Draft
+- Status: Done
 
 > A spec says WHAT and WHY. No code, file names or libraries.
 
