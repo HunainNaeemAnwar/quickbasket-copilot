@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -14,9 +15,11 @@ from copilot.store import Store
 from copilot.tickets import (
     MOVES,
     REASONS,
+    SLA_HOURS,
     STATUSES,
     TicketDesk,
     approve_refund_ticket,
+    compute_sla_info,
     detect_handover,
     reject_refund_ticket,
 )
@@ -306,3 +309,127 @@ def test_T11_T12_cli_staff_commands_and_logs(tmp_path: Path, monkeypatch: pytest
     assert len(updated_logs) >= 3
     assert len(paid_logs) == 1
     assert paid_logs[0]["refund_id"] == "RF-0001"
+
+
+def test_SLA1_SLA2_priority_targets_and_sla_fields() -> None:
+    """Verify SLA_HOURS targets (1h/4h/24h/48h) and SLA metadata on TicketDesk.get()."""
+    assert SLA_HOURS == {"urgent": 1, "high": 4, "normal": 24, "low": 48}
+
+    desk = TicketDesk(":memory:")
+    t_urg = desk.create("C-101", "safety", "Kettle sparked")
+    t_high = desk.create("C-101", "legal", "Consumer court notice")
+    t_norm = desk.create("C-101", "not_working" if False else "not_found", "Franchise question")
+    t_low = desk.create("C-101", "asked_for_human", "Low prio inquiry", priority="low")
+    # Note: asked_for_human has default 'normal', so test compute_sla_info directly for 'low'
+    created_dt = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+    low_sla = compute_sla_info(
+        created_dt.isoformat(),
+        "low",
+        "open",
+        now=created_dt + timedelta(hours=47),
+    )
+    assert low_sla["sla_hours"] == 48
+    assert low_sla["is_overdue"] is False
+    assert low_sla["sla_due_at"] == (created_dt + timedelta(hours=48)).isoformat()
+
+    urg_ticket = desk.get(t_urg["ticket_id"])
+    high_ticket = desk.get(t_high["ticket_id"])
+    norm_ticket = desk.get(t_norm["ticket_id"])
+    assert urg_ticket is not None and urg_ticket["sla_hours"] == 1
+    assert high_ticket is not None and high_ticket["sla_hours"] == 4
+    assert norm_ticket is not None and norm_ticket["sla_hours"] == 24
+    assert urg_ticket["is_overdue"] is False
+    assert t_low["ok"] is True
+
+
+def test_SLA3_resolved_and_closed_tickets_never_overdue() -> None:
+    """Verify resolved and closed tickets always report is_overdue=False even past SLA due."""
+    created_dt = datetime(2026, 12, 1, 10, 0, 0, tzinfo=timezone.utc)
+    far_future = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+
+    assert compute_sla_info(created_dt.isoformat(), "urgent", "resolved", now=far_future)["is_overdue"] is False
+    assert compute_sla_info(created_dt.isoformat(), "high", "closed", now=far_future)["is_overdue"] is False
+    assert compute_sla_info(created_dt.isoformat(), "urgent", "open", now=far_future)["is_overdue"] is True
+
+
+def test_SLA4_open_tickets_sorts_overdue_first_then_priority_then_oldest() -> None:
+    """Verify overdue normal ticket sorts ahead of non-overdue urgent ticket."""
+    desk = TicketDesk(":memory:")
+    t_normal_old = desk.create("C-101", "not_found", "Old normal ticket")
+    t_high_old = desk.create("C-102", "legal", "Old high ticket")
+    t_urgent_new = desk.create("C-103", "safety", "Fresh urgent ticket")
+
+    now = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+    conn = desk._connect()
+    try:
+        # normal (24h SLA) created 25h ago -> OVERDUE
+        conn.execute(
+            "UPDATE tickets SET created_at = ? WHERE ticket_id = ?",
+            ((now - timedelta(hours=25)).isoformat(), t_normal_old["ticket_id"]),
+        )
+        # high (4h SLA) created 5h ago -> OVERDUE
+        conn.execute(
+            "UPDATE tickets SET created_at = ? WHERE ticket_id = ?",
+            ((now - timedelta(hours=5)).isoformat(), t_high_old["ticket_id"]),
+        )
+        # urgent (1h SLA) created 10m ago -> NOT overdue
+        conn.execute(
+            "UPDATE tickets SET created_at = ? WHERE ticket_id = ?",
+            ((now - timedelta(minutes=10)).isoformat(), t_urgent_new["ticket_id"]),
+        )
+        conn.commit()
+    finally:
+        desk._close_if_file(conn)
+
+    ordered = desk.open_tickets(now=now)
+    assert [t["ticket_id"] for t in ordered] == [
+        t_high_old["ticket_id"],
+        t_normal_old["ticket_id"],
+        t_urgent_new["ticket_id"],
+    ]
+    assert ordered[0]["is_overdue"] is True
+    assert ordered[1]["is_overdue"] is True
+    assert ordered[2]["is_overdue"] is False
+
+
+def test_SLA6_for_customer_hides_internal_sla_fields() -> None:
+    """Verify for_customer continues returning only the 5 public T10 fields."""
+    desk = TicketDesk(":memory:")
+    desk.create("C-101", "not_found", "Need help")
+    public_rows = desk.for_customer("C-101")
+    assert len(public_rows) == 1
+    assert set(public_rows[0].keys()) == {"ticket_id", "status", "summary", "order_id", "staff_reply"}
+
+
+def test_SLA5_cli_staff_tickets_shows_sla_and_overdue_badge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """Verify staff tickets CLI shows SLA hours and OVERDUE label for overdue tickets."""
+    db_file = tmp_path / "quickbasket.db"
+    log_file = tmp_path / "copilot.jsonl"
+    monkeypatch.setenv("DB_PATH", str(db_file))
+
+    desk = TicketDesk(db_path=db_file)
+    t_overdue = desk.create("C-101", "safety", "Overdue safety issue")
+    t_fresh = desk.create("C-102", "not_found", "Fresh normal issue")
+
+    past = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+    conn = desk._connect()
+    try:
+        conn.execute(
+            "UPDATE tickets SET created_at = ? WHERE ticket_id = ?",
+            (past, t_overdue["ticket_id"]),
+        )
+        conn.commit()
+    finally:
+        desk._close_if_file(conn)
+
+    assert cli_main(["staff", "tickets", "--log-path", str(log_file)]) == 0
+    out = capsys.readouterr().out
+    lines = [line for line in out.strip().splitlines() if line.strip()]
+    assert t_overdue["ticket_id"] in lines[0]
+    assert "OVERDUE" in lines[0]
+    assert "SLA:1h" in lines[0]
+    assert t_fresh["ticket_id"] in lines[1]
+    assert "OVERDUE" not in lines[1]
+    assert "SLA:24h" in lines[1]
