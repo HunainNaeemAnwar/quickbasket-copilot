@@ -13,6 +13,7 @@ from tests.fakes import FakeChatModel
 
 def test_LS1_tracing_disabled_by_default(monkeypatch: Any) -> None:
     """Tracing stays disabled unless LANGSMITH_TRACING=true and LANGSMITH_API_KEY are set."""
+    monkeypatch.setattr("copilot.config.load_dotenv", lambda *args, **kwargs: False)
     monkeypatch.delenv("LANGSMITH_TRACING", raising=False)
     monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
     assert is_tracing_enabled() is False
@@ -26,6 +27,7 @@ def test_LS1_tracing_disabled_by_default(monkeypatch: Any) -> None:
 
 def test_LS2_tracing_summary_never_exposes_api_key(monkeypatch: Any) -> None:
     """tracing_summary returns safe config fields and never leaks the API key."""
+    monkeypatch.setattr("copilot.config.load_dotenv", lambda *args, **kwargs: False)
     secret_key = "lsv2_pt_super_secret_do_not_leak"
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
     monkeypatch.setenv("LANGSMITH_API_KEY", secret_key)
@@ -141,6 +143,7 @@ def test_LS5b_triage_message_supports_trace_config() -> None:
 
 def test_LS6_flush_traces_safe_when_disabled(monkeypatch: Any) -> None:
     """flush_traces is a safe no-op when tracing is disabled."""
+    monkeypatch.setattr("copilot.config.load_dotenv", lambda *args, **kwargs: False)
     monkeypatch.delenv("LANGSMITH_TRACING", raising=False)
     monkeypatch.delenv("LANGSMITH_API_KEY", raising=False)
     flush_traces()
