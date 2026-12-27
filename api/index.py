@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import os
 
-if os.getenv("VERCEL") == "1":
-    os.environ.setdefault("DB_PATH", "/tmp/quickbasket.db")
-    os.environ.setdefault("LOG_PATH", "/tmp/copilot.jsonl")
+# Vercel's deployment filesystem (/var/task) is read-only; /tmp is the only writable directory.
+_db_path = os.getenv("DB_PATH", "").strip()
+if not _db_path or not _db_path.startswith("/"):
+    os.environ["DB_PATH"] = "/tmp/quickbasket.db"
+
+_log_path = os.getenv("LOG_PATH", "").strip()
+if not _log_path or not _log_path.startswith("/"):
+    os.environ["LOG_PATH"] = "/tmp/copilot.jsonl"
 
 from copilot.api import create_app
 
-_default_log = "/tmp/copilot.jsonl" if os.getenv("VERCEL") == "1" else "logs/copilot.jsonl"
-app = create_app(log_path=os.getenv("LOG_PATH", _default_log))
+app = create_app(log_path=os.environ["LOG_PATH"])
