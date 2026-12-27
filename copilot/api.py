@@ -34,6 +34,7 @@ from copilot.knowledge import DEFAULT_COLLECTION, HelpSearch
 from copilot.logs import filter_logs, log_event, summarize_logs
 from copilot.store import Store
 from copilot.tickets import approve_refund_ticket, reject_refund_ticket
+from copilot.tracing import build_trace_config
 from copilot.triage import TicketTriage, triage_message
 
 
@@ -374,7 +375,11 @@ def create_app(
         )
 
         agent = _get_or_init_agent(app)
-        config = {"configurable": {"thread_id": thread_id}}
+        config = build_trace_config(
+            thread_id,
+            surface="staff_api",
+            run_name="staff_chat",
+        )
         try:
             reply_text, tools_used, pending = _run_agent_stream(
                 agent,
@@ -435,7 +440,11 @@ def create_app(
                 resume_decisions.append({"type": "reject", "message": reason})
 
         agent = _get_or_init_agent(app)
-        config = {"configurable": {"thread_id": req.thread_id}}
+        config = build_trace_config(
+            req.thread_id,
+            surface="staff_api",
+            run_name="staff_chat_approve",
+        )
         try:
             reply_text, tools_used, pending = _run_agent_stream(
                 agent,
