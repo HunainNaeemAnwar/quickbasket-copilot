@@ -1,26 +1,79 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --qb-canvas: #f4f7f6;
+  --qb-ink: #0f172a;
+  --qb-ink-muted: #64748b;
+  --qb-accent: #0d6b4b;
+  --qb-accent-hover: #095239;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --color-background: var(--qb-canvas);
+  --color-foreground: var(--qb-ink);
+  --font-sans: var(--font-jakarta-sans), -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  color: var(--qb-ink);
+  font-family: var(--font-sans);
+}
+
+/* Soft ambient Apple-inspired luminous backdrop */
+.qb-ambient-bg {
+  background-color: #f3f6f8;
+  background-image:
+    radial-gradient(at 12% 14%, rgba(167, 243, 208, 0.42) 0px, transparent 52%),
+    radial-gradient(at 86% 18%, rgba(186, 230, 253, 0.48) 0px, transparent 48%),
+    radial-gradient(at 78% 84%, rgba(253, 230, 138, 0.25) 0px, transparent 52%),
+    radial-gradient(at 18% 82%, rgba(209, 250, 229, 0.35) 0px, transparent 50%);
+  background-attachment: fixed;
+}
+
+.qb-glass {
+  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.75);
+  box-shadow:
+    0 20px 50px -18px rgba(15, 23, 42, 0.1),
+    0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.qb-glass-soft {
+  background: rgba(255, 255, 255, 0.58);
+  backdrop-filter: blur(16px) saturate(150%);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, 0.7);
+}
+
+/* Subtle custom scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.22);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.38);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
