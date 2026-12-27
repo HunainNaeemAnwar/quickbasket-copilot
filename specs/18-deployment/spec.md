@@ -1,7 +1,7 @@
 # Spec: Vercel Deployment (Backend + Web Chat)
 
 - Feature: 18 Deploying the backend and the web chat online (Phase 2, Bonus)
-- Status: Planned
+- Status: Done
 
 > A spec says WHAT and WHY. No code, file names or libraries.
 

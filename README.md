@@ -1,6 +1,6 @@
 # QuickBasket Support Copilot & Customer Assistant
 
-An AI-powered customer support platform for **QuickBasket**, an online grocery and home essentials store in Karachi. Built with **Python 3.12**, **LangChain 1.x** (`create_agent` + middleware), **LangGraph**, **Pinecone**, **FastAPI**, **SQLite**, and **Next.js**.
+An AI-powered customer support platform for **QuickBasket**, an online grocery and home essentials store in Karachi. Built with **Python 3.12.3**, **LangChain 1.7.0** (`create_agent` + middleware), **LangGraph 1.3.4**, **Pinecone 8.1.2**, **FastAPI 0.168.4**, **SQLite**, and **Next.js 16.5.3** (React 19.3.1).
 
 The platform serves two audiences from one shared core:
 - **Customers** via a streaming Next.js web chat (`/`) backed by hybrid-search Help Center RAG, self-service order lookup, and automatic small-refund payouts (`<= Rs 1,000`).
@@ -32,7 +32,7 @@ flowchart LR
 
 ### Phase 1 — Staff Support Copilot
 - **Deterministic Store & Money Rules:** Order lookup (`QB-1001` normalization), product search, refund eligibility (`R7`–`R14`, `G10`), and ticket creation in `copilot/store.py`.
-- **LangChain 1.x Staff Agent:** `create_agent` with 5 tools, LangGraph checkpointer, and mandatory Human-in-the-Loop (`HumanInTheLoopMiddleware`) approval before any `issue_refund` executes.
+- **LangChain 1.7.0 Staff Agent:** `create_agent` with 5 tools, LangGraph checkpointer, and mandatory Human-in-the-Loop (`HumanInTheLoopMiddleware`) approval before any `issue_refund` executes.
 - **Layered Guardrails (`G1`–`G12`):** Pre-model input blocking (empty, `> 1000` chars, jailbreaks with 3-strike chat flagging), PII redaction on input/output/logs (`[PHONE]`, `[CNIC]`, `[EMAIL]`, `[CARD]`), canary leak prevention (`QB-SECRET-7731`), and per-thread/per-run call limits.
 - **Ticket Triage & Audit Logs:** Structured `TicketTriage` (`copilot/triage.py`) with deterministic safety/legal priority overrides (`R19`–`R23`), plus recursive PII-masked JSONL logging (`copilot/logs.py`).
 
@@ -79,8 +79,8 @@ quickbasket-copilot/
 ## Getting Started
 
 ### Prerequisites
-- Python 3.12+ with [`uv`](https://docs.astral.sh/uv/)
-- Node.js 20+ with `npm`
+- Python 3.12.3+ with [`uv`](https://docs.astral.sh/uv/)
+- Node.js 20+ (verified on v24.18.0) with `npm`
 - A Google AI Studio API key (`GOOGLE_API_KEY`) and a Pinecone API key (`PINECONE_API_KEY`)
 
 ### 1. Install Dependencies
@@ -163,6 +163,31 @@ uv run python -m copilot.cli staff reject T-0001 "Outside return window"
 uv run python -m copilot.cli triage "The kettle from QB-1003 gave a shock!"
 uv run python -m copilot.cli logs --last 20 --level WARNING
 ```
+
+---
+
+## Vercel Deployment (Backend + Web Chat)
+
+Deploy the FastAPI backend and Next.js frontend as **two separate Vercel projects** from this repository:
+
+### 1. Backend Project (Root Directory: `.`)
+- Uses `api/index.py`, `vercel.json`, and `requirements.txt` (generated via `uv export --no-dev --no-hashes -o requirements.txt`).
+- Set these Environment Variables in Vercel Project Settings:
+  - `GOOGLE_API_KEY`, `MODEL`, `EMBEDDING_MODEL`, `EMBEDDING_DIM`
+  - `PINECONE_API_KEY`, `PINECONE_INDEX`, `MIN_SCORE`
+  - `STAFF_PASSWORD`
+  - `FRONTEND_ORIGIN` — comma-separated frontend URLs (e.g. `https://your-web.vercel.app`)
+  - Optional: `LANGSMITH_TRACING`, `LANGSMITH_API_KEY`, `LANGSMITH_PROJECT`
+- Verify after deploy: `GET https://<your-backend>.vercel.app/api/health` returns `{"status": "ok"}`.
+
+> [!NOTE]
+> On Vercel Serverless (`VERCEL=1`), the deployment filesystem is read-only, so `api/index.py` defaults `DB_PATH` to `/tmp/quickbasket.db` and `LOG_PATH` to `/tmp/copilot.jsonl`. Runtime tickets, refunds, and in-memory sessions reset on cold starts or redeploys.
+
+### 2. Frontend Project (Root Directory: `web`)
+- Framework Preset: **Next.js**
+- Environment Variable:
+  - `NEXT_PUBLIC_API_URL=https://<your-backend>.vercel.app`
+- After the frontend deploys, add its live `https://...vercel.app` URL to the backend project's `FRONTEND_ORIGIN` and redeploy the backend.
 
 ---
 

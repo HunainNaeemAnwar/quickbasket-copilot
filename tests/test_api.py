@@ -803,3 +803,50 @@ def test_SR1_SR2_SR3_SR4_api_chat_stream_sse_auth_ratelimit_and_handover(tmp_pat
     assert "message_in" in logs_text
     assert "message_out" in logs_text
     assert token not in logs_text
+
+
+def test_DP3_cors_supports_multiple_origins_and_strips_trailing_slash(tmp_path: Path) -> None:
+    """DP3: FRONTEND_ORIGIN accepts comma-separated origins and normalizes trailing slashes."""
+    app = create_app(
+        model=FakeChatModel(),
+        store=Store(data_dir="data"),
+        log_path=tmp_path / "cors.jsonl",
+        frontend_origin="https://quickbasket.vercel.app/, http://localhost:3000/",
+    )
+    client = TestClient(app)
+
+    res_prod = client.options(
+        "/api/health",
+        headers={
+            "Origin": "https://quickbasket.vercel.app",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert res_prod.headers.get("access-control-allow-origin") == "https://quickbasket.vercel.app"
+
+    res_local = client.options(
+        "/api/health",
+        headers={
+            "Origin": "http://localhost:3000",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+    assert res_local.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+
+def test_DP2_vercel_entrypoint_uses_tmp_paths(monkeypatch: Any) -> None:
+    """DP2: api.index defaults DB_PATH and log_path to /tmp when VERCEL=1."""
+    import importlib
+
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("DB_PATH", raising=False)
+    monkeypatch.delenv("LOG_PATH", raising=False)
+
+    api_index = importlib.import_module("api.index")
+    api_index = importlib.reload(api_index)
+
+    assert api_index.app.state.log_path == Path("/tmp/copilot.jsonl")
+    assert api_index.app.state.store._db_path == "/tmp/quickbasket.db"
+    res = TestClient(api_index.app).get("/api/health")
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok"}

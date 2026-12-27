@@ -322,11 +322,14 @@ def create_app(
         max_messages = int(raw_limit)
     app.state.max_messages = max_messages
 
-    origin = frontend_origin if frontend_origin is not None else os.getenv("FRONTEND_ORIGIN", "").strip()
-    if origin:
+    origin_raw = (
+        frontend_origin if frontend_origin is not None else os.getenv("FRONTEND_ORIGIN", "").strip()
+    )
+    origins = [item.strip().rstrip("/") for item in origin_raw.split(",") if item.strip()]
+    if origins:
         app.add_middleware(
             CORSMiddleware,
-            allow_origins=[origin],
+            allow_origins=origins,
             allow_credentials=True,
             allow_methods=["*"],
             allow_headers=["*"],
