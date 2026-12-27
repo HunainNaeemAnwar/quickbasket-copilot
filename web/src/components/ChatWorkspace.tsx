@@ -6,7 +6,7 @@ import {
   LoginResponse,
   TicketSummary,
   logout,
-  sendChat,
+  streamChat,
 } from "@/lib/api";
 import TicketsPanel from "@/components/TicketsPanel";
 
@@ -58,20 +58,38 @@ export default function ChatWorkspace({
       role: "user",
       text: trimmed,
     };
+    const botId = `a-${Date.now()}`;
     setMessages((prev) => [...prev, userMsg]);
     setInput("");
     setIsSending(true);
 
     try {
-      const res = await sendChat(session.token, chatId, trimmed);
-      const botMsg: ChatMessage = {
-        id: `a-${Date.now()}`,
-        role: "assistant",
-        text: res.reply,
-        sources: res.sources,
-        ticket: res.ticket,
-      };
-      setMessages((prev) => [...prev, botMsg]);
+      const res = await streamChat(session.token, chatId, trimmed, (chunk) => {
+        setMessages((prev) => {
+          const exists = prev.some((m) => m.id === botId);
+          if (!exists) {
+            return [...prev, { id: botId, role: "assistant", text: chunk }];
+          }
+          return prev.map((m) =>
+            m.id === botId ? { ...m, text: m.text + chunk } : m,
+          );
+        });
+      });
+
+      setMessages((prev) => {
+        const exists = prev.some((m) => m.id === botId);
+        const finalMsg: ChatMessage = {
+          id: botId,
+          role: "assistant",
+          text: res.reply,
+          sources: res.sources,
+          ticket: res.ticket,
+        };
+        if (!exists) {
+          return [...prev, finalMsg];
+        }
+        return prev.map((m) => (m.id === botId ? finalMsg : m));
+      });
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 401) {

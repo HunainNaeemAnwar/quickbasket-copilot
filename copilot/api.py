@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
@@ -25,6 +28,7 @@ from copilot.customer_agent import (
     chat_once,
     check_login,
     load_customers,
+    stream_chat_once,
 )
 from copilot.knowledge import DEFAULT_COLLECTION, HelpSearch
 from copilot.logs import filter_logs, log_event, summarize_logs
@@ -556,12 +560,11 @@ def create_app(
         app.state.sessions.pop(token, None)
         return {"ok": True}
 
-    @app.post("/api/chat", response_model=CustomerChatResponse)
-    def api_chat(
+    def _prepare_customer_chat_turn(
         req: CustomerChatRequest,
-        authorization: Annotated[str | None, Header()] = None,
-    ) -> CustomerChatResponse:
-        """Handle one authenticated customer chat turn with rate limit and handover (A8-A12, G15)."""
+        authorization: str | None,
+    ) -> tuple[str, str, dict[str, str] | None]:
+        """Validate session, enforce G15 rate limit, log message_in, and run handover check."""
         _, session = _require_customer_session(app, authorization)
         customer_id = session["customer_id"]
         thread_id = f"{customer_id}:{req.chat_id}"
@@ -620,6 +623,27 @@ def create_app(
                     reason=handover_reason,
                     ticket_id=handover_ticket["ticket_id"],
                 )
+        return customer_id, thread_id, handover_ticket
+
+    def _format_ticket_footer(reply_text: str, ticket: dict[str, str] | None) -> tuple[str, str]:
+        """Return (full_reply, extra_footer_chunk) ensuring T9 ticket footer is present."""
+        if ticket and (
+            ticket["ticket_id"] not in reply_text
+            or "Our team replies within 24 hours." not in reply_text
+        ):
+            footer = f"Ticket {ticket['ticket_id']} ({ticket['status']}). Our team replies within 24 hours."
+            prefix = "\n\n" if reply_text else ""
+            extra = f"{prefix}{footer}"
+            return f"{reply_text}{extra}".strip(), extra
+        return reply_text, ""
+
+    @app.post("/api/chat", response_model=CustomerChatResponse)
+    def api_chat(
+        req: CustomerChatRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> CustomerChatResponse:
+        """Handle one authenticated customer chat turn with rate limit and handover (A8-A12, G15)."""
+        customer_id, thread_id, handover_ticket = _prepare_customer_chat_turn(req, authorization)
 
         try:
             agent = _get_or_init_customer_agent(app)
@@ -644,15 +668,7 @@ def create_app(
             sources = []
             ticket = handover_ticket
 
-        if ticket and (
-            ticket["ticket_id"] not in reply_text
-            or "Our team replies within 24 hours." not in reply_text
-        ):
-            reply_text = (
-                f"{reply_text}\n\n"
-                f"Ticket {ticket['ticket_id']} ({ticket['status']}). "
-                "Our team replies within 24 hours."
-            ).strip()
+        reply_text, _ = _format_ticket_footer(reply_text, ticket)
 
         log_event(
             app.state.log_path,
@@ -666,6 +682,80 @@ def create_app(
             reply=reply_text,
             sources=sources,
             ticket=ticket,
+        )
+
+    @app.post("/api/chat/stream")
+    def api_chat_stream(
+        req: CustomerChatRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> StreamingResponse:
+        """Stream one authenticated customer chat turn over SSE (SR1-SR4)."""
+        customer_id, thread_id, handover_ticket = _prepare_customer_chat_turn(req, authorization)
+
+        def _sse(event: str, payload: dict[str, Any]) -> str:
+            return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+        def event_stream() -> Iterator[str]:
+            reply_text = ""
+            sources: list[str] = []
+            ticket: dict[str, str] | None = handover_ticket
+
+            try:
+                agent = _get_or_init_customer_agent(app)
+                for ev in stream_chat_once(agent, customer_id, req.chat_id, req.message):
+                    if ev.get("type") == "token":
+                        yield _sse("token", {"text": str(ev.get("text", ""))})
+                        time.sleep(0.02)
+                    elif ev.get("type") == "done":
+                        reply_text = str(ev.get("reply", ""))
+                        sources = list(ev.get("sources") or [])
+                        ticket = ev.get("ticket") or handover_ticket
+            except Exception as exc:
+                log_event(
+                    app.state.log_path,
+                    "error",
+                    level="ERROR",
+                    thread_id=thread_id,
+                    customer_id=customer_id,
+                    where="api.customer_chat_stream",
+                    error=str(exc),
+                )
+                reply_text = (
+                    "Sorry, something went wrong on our side. "
+                    "Please try again or ask to create a support ticket."
+                )
+                sources = []
+                ticket = handover_ticket
+                yield _sse("token", {"text": reply_text})
+
+            reply_text, extra_footer = _format_ticket_footer(reply_text, ticket)
+            if extra_footer:
+                yield _sse("token", {"text": extra_footer})
+
+            log_event(
+                app.state.log_path,
+                "message_out",
+                thread_id=thread_id,
+                customer_id=customer_id,
+                text=reply_text,
+            )
+            yield _sse(
+                "done",
+                {
+                    "chat_id": req.chat_id,
+                    "reply": reply_text,
+                    "sources": sources,
+                    "ticket": ticket,
+                },
+            )
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @app.get("/api/tickets")

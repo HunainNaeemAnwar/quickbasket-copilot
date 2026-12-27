@@ -103,6 +103,98 @@ export function sendChat(
   });
 }
 
+export async function streamChat(
+  token: string,
+  chatId: string,
+  message: string,
+  onToken: (chunk: string) => void,
+): Promise<ChatResponse> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/api/chat/stream`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ chat_id: chatId, message }),
+    });
+  } catch {
+    throw new ApiError(
+      0,
+      "Unable to reach QuickBasket support right now. Please try again.",
+    );
+  }
+
+  if (!response.ok) {
+    let data: Record<string, unknown> = {};
+    try {
+      data = (await response.json()) as Record<string, unknown>;
+    } catch {
+      // Non-JSON response fallback
+    }
+    const detail =
+      typeof data.detail === "string" && data.detail.trim()
+        ? data.detail
+        : "Something went wrong. Please try again.";
+    throw new ApiError(response.status, detail);
+  }
+
+  if (!response.body) {
+    throw new ApiError(500, "Streaming response body was empty.");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let donePayload: ChatResponse | null = null;
+
+  const processBlock = (block: string) => {
+    const trimmed = block.trim();
+    if (!trimmed) return;
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of trimmed.split("\n")) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const rawJson = dataLines.join("\n");
+    try {
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      if (eventName === "token" && typeof parsed.text === "string") {
+        onToken(parsed.text);
+      } else if (eventName === "done") {
+        donePayload = parsed as unknown as ChatResponse;
+      }
+    } catch {
+      // Ignore malformed SSE chunk
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    const blocks = buffer.split("\n\n");
+    buffer = blocks.pop() ?? "";
+    for (const block of blocks) {
+      processBlock(block);
+    }
+  }
+  if (buffer.trim()) {
+    processBlock(buffer);
+  }
+
+  if (!donePayload) {
+    throw new ApiError(500, "Stream ended unexpectedly. Please try again.");
+  }
+  return donePayload;
+}
+
 export async function getMyTickets(token: string): Promise<CustomerTicket[]> {
   const data = await requestJson<{ tickets?: CustomerTicket[] }>("/api/tickets", {
     method: "GET",

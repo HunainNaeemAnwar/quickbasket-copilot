@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,7 +22,7 @@ from langchain.agents.middleware import (
 )
 from langchain.tools import ToolRuntime
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
@@ -546,6 +546,52 @@ def build_customer_agent(
     )
 
 
+def _collect_update_artifacts(
+    chunk: dict[str, Any],
+    sources: list[str],
+    seen_sources: set[str],
+) -> tuple[str, dict[str, str] | None]:
+    """Extract reply text, help sources, and ticket metadata from an updates chunk."""
+    reply_text = ""
+    ticket: dict[str, str] | None = None
+    for node_output in chunk.values():
+        if not isinstance(node_output, dict):
+            continue
+        for msg in node_output.get("messages") or []:
+            if isinstance(msg, AIMessage):
+                candidate = _extract_message_text(msg)
+                if candidate:
+                    reply_text = candidate
+            elif isinstance(msg, ToolMessage):
+                try:
+                    payload = json.loads(str(msg.content))
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                if msg.name == "search_help" and payload.get("found"):
+                    for item in payload.get("results") or []:
+                        src = str(item.get("source", "")).strip()
+                        if src and src not in seen_sources:
+                            seen_sources.add(src)
+                            sources.append(src)
+                elif msg.name == "create_ticket" and payload.get("ok") and payload.get("ticket_id"):
+                    ticket = {
+                        "ticket_id": str(payload["ticket_id"]),
+                        "status": str(payload.get("status", "open")),
+                    }
+                elif (
+                    msg.name == "request_refund"
+                    and payload.get("result") == "ticket"
+                    and payload.get("ticket_id")
+                ):
+                    ticket = {
+                        "ticket_id": str(payload["ticket_id"]),
+                        "status": str(payload.get("status", "open")),
+                    }
+    return reply_text, ticket
+
+
 def chat_once(
     agent: Any,
     customer_id: str,
@@ -570,43 +616,71 @@ def chat_once(
     ):
         if not isinstance(chunk, dict):
             continue
-        for node_output in chunk.values():
-            if not isinstance(node_output, dict):
-                continue
-            for msg in node_output.get("messages") or []:
-                if isinstance(msg, AIMessage):
-                    candidate = _extract_message_text(msg)
-                    if candidate:
-                        reply_text = candidate
-                elif isinstance(msg, ToolMessage):
-                    try:
-                        payload = json.loads(str(msg.content))
-                    except (json.JSONDecodeError, TypeError):
-                        continue
-                    if not isinstance(payload, dict):
-                        continue
-                    if msg.name == "search_help" and payload.get("found"):
-                        for item in payload.get("results") or []:
-                            src = str(item.get("source", "")).strip()
-                            if src and src not in seen_sources:
-                                seen_sources.add(src)
-                                sources.append(src)
-                    elif msg.name == "create_ticket" and payload.get("ok") and payload.get("ticket_id"):
-                        ticket = {
-                            "ticket_id": str(payload["ticket_id"]),
-                            "status": str(payload.get("status", "open")),
-                        }
-                    elif (
-                        msg.name == "request_refund"
-                        and payload.get("result") == "ticket"
-                        and payload.get("ticket_id")
-                    ):
-                        ticket = {
-                            "ticket_id": str(payload["ticket_id"]),
-                            "status": str(payload.get("status", "open")),
-                        }
+        chunk_reply, chunk_ticket = _collect_update_artifacts(chunk, sources, seen_sources)
+        if chunk_reply:
+            reply_text = chunk_reply
+        if chunk_ticket is not None:
+            ticket = chunk_ticket
 
     return {
+        "reply": reply_text,
+        "sources": sources,
+        "ticket": ticket,
+    }
+
+
+def stream_chat_once(
+    agent: Any,
+    customer_id: str,
+    chat_id: str,
+    message: str,
+) -> Iterator[dict[str, Any]]:
+    """Stream one customer message on `customer_id:chat_id`, yielding token and done events."""
+    thread_id = f"{customer_id}:{chat_id}"
+    config = {"configurable": {"thread_id": thread_id}}
+    context = CustomerContext(customer_id=customer_id)
+
+    reply_text = ""
+    streamed_parts: list[str] = []
+    sources: list[str] = []
+    seen_sources: set[str] = set()
+    ticket: dict[str, str] | None = None
+
+    for mode, payload in agent.stream(
+        {"messages": [HumanMessage(content=message)]},
+        config=config,
+        context=context,
+        stream_mode=["messages", "updates"],
+    ):
+        if mode == "messages" and isinstance(payload, tuple) and len(payload) == 2:
+            msg_chunk, metadata = payload
+            node_name = metadata.get("langgraph_node") if isinstance(metadata, dict) else None
+            if (
+                isinstance(msg_chunk, AIMessageChunk)
+                and not getattr(msg_chunk, "tool_calls", None)
+                and not getattr(msg_chunk, "tool_call_chunks", None)
+                and node_name in (None, "model", "agent")
+            ):
+                token_text = _extract_message_text(msg_chunk)
+                if token_text:
+                    streamed_parts.append(token_text)
+                    yield {"type": "token", "text": token_text}
+        elif mode == "updates" and isinstance(payload, dict):
+            chunk_reply, chunk_ticket = _collect_update_artifacts(payload, sources, seen_sources)
+            if chunk_reply:
+                reply_text = chunk_reply
+            if chunk_ticket is not None:
+                ticket = chunk_ticket
+
+    if not streamed_parts and reply_text:
+        for piece in re.findall(r"\S+\s*", reply_text) or [reply_text]:
+            streamed_parts.append(piece)
+            yield {"type": "token", "text": piece}
+    elif not reply_text and streamed_parts:
+        reply_text = "".join(streamed_parts)
+
+    yield {
+        "type": "done",
         "reply": reply_text,
         "sources": sources,
         "ticket": ticket,
