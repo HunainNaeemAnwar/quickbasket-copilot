@@ -1,7 +1,7 @@
 # Spec: LangSmith Tracing
 
 - **Feature:** 17 — LangSmith Tracing (Bonus)
-- **Status:** Draft
+- **Status:** Done
 - **Applies to:** Phase 1 Staff Copilot (`cli.py`, `api.py`, `triage.py`) & Phase 2 Customer Assistant (`customer_agent.py`, `api.py`)
 
 ---

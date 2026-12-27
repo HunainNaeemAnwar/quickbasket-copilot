@@ -19,6 +19,7 @@ from copilot.knowledge import DEFAULT_COLLECTION, build_index
 from copilot.logs import filter_logs, log_event, summarize_logs
 from copilot.store import Store
 from copilot.tickets import TicketDesk, approve_refund_ticket, reject_refund_ticket
+from copilot.tracing import build_trace_config, flush_traces
 from copilot.triage import triage_message
 
 DEFAULT_LOG_PATH = Path("logs/copilot.jsonl")
@@ -198,7 +199,11 @@ def run_chat(
         )
 
         reply_text = ""
-        config = {"configurable": {"thread_id": thread_id}}
+        config = build_trace_config(
+            thread_id,
+            surface="staff_cli",
+            run_name="staff_chat",
+        )
         try:
             reply_text, interrupts = _stream_turn(
                 agent,
@@ -361,6 +366,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model = get_model()
         result = triage_message(args.message, model)
         print(result.model_dump_json(indent=2))
+        flush_traces()
         return 0
 
     if args.command == "rebuild-index":

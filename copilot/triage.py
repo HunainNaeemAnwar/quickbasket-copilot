@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from copilot.safety import mask_pii
 from copilot.store import normalize_order_id
+from copilot.tracing import build_trace_config
 
 _ORDER_ID_SEARCH_RE = re.compile(
     r"(?<![A-Za-z0-9])(#?\s*qb[-\s]?\d{4})(?!\d)",
@@ -103,15 +104,25 @@ def apply_priority_rules(triage: TicketTriage, text: str) -> TicketTriage:
     )
 
 
-def triage_message(text: str, model: BaseChatModel) -> TicketTriage:
+def triage_message(
+    text: str,
+    model: BaseChatModel,
+    *,
+    trace_config: dict[str, object] | None = None,
+) -> TicketTriage:
     """Classify one customer message using structured output, then apply R20-R23 rules."""
     masked_text = mask_pii(text)
     structured_model = model.with_structured_output(TicketTriage)
+    config = trace_config or build_trace_config(
+        surface="triage",
+        run_name="ticket_triage",
+    )
     raw_triage = structured_model.invoke(
         [
             SystemMessage(content=_TRIAGE_SYSTEM_PROMPT),
             HumanMessage(content=masked_text),
-        ]
+        ],
+        config=config,
     )
     if not isinstance(raw_triage, TicketTriage):
         raw_triage = TicketTriage.model_validate(raw_triage)

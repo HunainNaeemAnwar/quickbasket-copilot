@@ -19,6 +19,9 @@ DEFAULT_REQUESTY_BASE_URL = "https://router.requesty.ai/v1"
 DEFAULT_REQUESTY_MODEL = "google/gemma-4-31b-it"
 DEFAULT_EMBEDDING_MODEL = "gemini-embedding-001"
 DEFAULT_EMBEDDING_DIM = 768
+DEFAULT_LANGSMITH_PROJECT = "quickbasket-copilot"
+DEFAULT_LANGSMITH_ENDPOINT = "https://api.smith.langchain.com"
+DEFAULT_LANGSMITH_SAMPLING_RATE = 1.0
 
 
 def store_today() -> str:
@@ -156,10 +159,59 @@ def _check_rag() -> None:
     print("Pinecone OK")
 
 
+def is_tracing_enabled() -> bool:
+    """Return True when LANGSMITH_TRACING=true and LANGSMITH_API_KEY is non-empty."""
+    load_dotenv()
+    flag = os.getenv("LANGSMITH_TRACING", "").strip().lower()
+    api_key = os.getenv("LANGSMITH_API_KEY", "").strip()
+    return flag == "true" and bool(api_key)
+
+
+def tracing_summary() -> dict[str, object]:
+    """Return safe LangSmith tracing settings without exposing LANGSMITH_API_KEY."""
+    load_dotenv()
+    project = (
+        os.getenv("LANGSMITH_PROJECT", DEFAULT_LANGSMITH_PROJECT).strip()
+        or DEFAULT_LANGSMITH_PROJECT
+    )
+    endpoint = (
+        os.getenv("LANGSMITH_ENDPOINT", DEFAULT_LANGSMITH_ENDPOINT).strip()
+        or DEFAULT_LANGSMITH_ENDPOINT
+    )
+    rate_raw = (
+        os.getenv("LANGSMITH_TRACING_SAMPLING_RATE", str(DEFAULT_LANGSMITH_SAMPLING_RATE)).strip()
+        or str(DEFAULT_LANGSMITH_SAMPLING_RATE)
+    )
+    try:
+        sampling_rate = float(rate_raw)
+    except ValueError:
+        sampling_rate = DEFAULT_LANGSMITH_SAMPLING_RATE
+
+    return {
+        "enabled": is_tracing_enabled(),
+        "project": project,
+        "endpoint": endpoint,
+        "sampling_rate": sampling_rate,
+    }
+
+
+def _check_tracing() -> None:
+    """Print safe LangSmith tracing status without exposing secrets."""
+    summary = tracing_summary()
+    status = "enabled" if summary["enabled"] else "disabled"
+    print(f"LangSmith tracing: {status}")
+    print(f"Project: {summary['project']}")
+    print(f"Endpoint: {summary['endpoint']}")
+    print(f"Sampling rate: {summary['sampling_rate']}")
+
+
 def main() -> None:
-    """Run one real model check (or `rag` check) and print the reply."""
+    """Run one real model check (or `rag` / `tracing` check) and print the reply."""
     if len(sys.argv) > 1 and sys.argv[1] == "rag":
         _check_rag()
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "tracing":
+        _check_tracing()
         return
 
     try:

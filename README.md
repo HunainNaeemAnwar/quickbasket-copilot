@@ -14,7 +14,7 @@ An AI-powered customer support assistant for **QuickBasket** (an online grocery 
 - [x] Bonus: client change card (`C1`–`C2`: in-chat `/tickets`, `/refunds`, `/help` & `logs --level` / `--event`)
 - [x] Bonus: backend (FastAPI)
 - [ ] Bonus: frontend
-- [ ] Bonus: tracing (LangSmith)
+- [x] Bonus: tracing (LangSmith)
 - [x] Bonus: GitHub test check (`.github/workflows/test.yml`)
 
 ---
@@ -30,6 +30,7 @@ quickbasket-copilot/
 │   ├── logs.py          # Privacy-safe JSONL logger (log_event), filter_logs, & summarize_logs
 │   ├── agent.py         # LangChain 1.x create_agent, 5 tools, and layered middleware
 │   ├── triage.py        # Structured ticket triage (R19–R23) with deterministic priority rules
+│   ├── tracing.py       # LangSmith trace config, thread metadata, PII redaction, & flush
 │   ├── cli.py           # Terminal CLI: chat (with HITL & slash commands), logs, and triage
 │   └── api.py           # FastAPI HTTP backend (health, store, chat, approve, triage, logs)
 ├── data/                # Read-only mock store data (orders.json, products.json, policies.md)
@@ -59,9 +60,10 @@ quickbasket-copilot/
    - **Requesty.ai (OpenAI-compatible):** `REQUESTY_API_KEY=...` and `MODEL=google/gemma-4-31b-it`
    - **Store date & rate limit:** `STORE_TODAY=2026-12-21`, `REQUESTS_PER_MINUTE=6`
 
-3. **Verify model connection:**
+3. **Verify model & tracing connection:**
    ```bash
    uv run python -m copilot.config
+   uv run python -m copilot.config tracing
    ```
 
 ---

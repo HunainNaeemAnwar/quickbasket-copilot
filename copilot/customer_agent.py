@@ -37,6 +37,7 @@ from copilot.knowledge import HelpSearch
 from copilot.logs import log_event
 from copilot.safety import BLOCKED_REPLY, check_input
 from copilot.store import Store, normalize_order_id
+from copilot.tracing import build_trace_config
 from copilot.triage import triage_message
 
 CUSTOMER_TOOL_NAMES: list[str] = [
@@ -600,7 +601,13 @@ def chat_once(
 ) -> dict[str, Any]:
     """Run one customer message on thread `customer_id:chat_id` and return reply, sources, and ticket."""
     thread_id = f"{customer_id}:{chat_id}"
-    config = {"configurable": {"thread_id": thread_id}}
+    config = build_trace_config(
+        thread_id,
+        surface="customer_web",
+        customer_id=customer_id,
+        chat_id=chat_id,
+        run_name="customer_chat",
+    )
     context = CustomerContext(customer_id=customer_id)
 
     reply_text = ""
@@ -637,7 +644,13 @@ def stream_chat_once(
 ) -> Iterator[dict[str, Any]]:
     """Stream one customer message on `customer_id:chat_id`, yielding token and done events."""
     thread_id = f"{customer_id}:{chat_id}"
-    config = {"configurable": {"thread_id": thread_id}}
+    config = build_trace_config(
+        thread_id,
+        surface="customer_web",
+        customer_id=customer_id,
+        chat_id=chat_id,
+        run_name="customer_chat",
+    )
     context = CustomerContext(customer_id=customer_id)
 
     reply_text = ""
